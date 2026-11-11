@@ -1,76 +1,103 @@
+"""Node 3: Raspberry Pi parking occupancy and ventilation controller."""
+from __future__ import annotations
+
 import argparse
 import json
-import random
 import time
 from pathlib import Path
 
-def load_config():
-    p = Path(__file__).with_name("config.json")
-    return json.loads((p if p.exists() else Path(__file__).with_name("config.example.json")).read_text(encoding="utf-8"))
+from controller import ParkingController, classify
+from hardware import RealHardware, SimulatedHardware
+from transport import MQTTTransport
 
-def classify(distance_cm, threshold):
-    return distance_cm < threshold
 
-def run():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--simulate", action="store_true")
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--once", action="store_true")
-    args = parser.parse_args()
-    cfg = load_config()
-    simulated = args.simulate or args.dry_run or cfg.get("simulate", False)
-    state = {"fan_override": None}
-    client = None
-    if not args.dry_run:
-        import paho.mqtt.client as mqtt
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="parking-node3")
-        def on_connect(client, userdata, flags, reason_code, properties):
-            if not reason_code.is_failure:
-                client.subscribe("parking/node3/command")
-        def on_message(client, userdata, msg):
-            try:
-                command = json.loads(msg.payload.decode())
-                if command.get("fan") == "auto":
-                    state["fan_override"] = None
-                elif isinstance(command.get("fan"), bool):
-                    state["fan_override"] = command["fan"]
-            except (ValueError, UnicodeDecodeError):
-                print("Invalid command ignored")
-        client.on_connect = on_connect
-        client.on_message = on_message
-        client.connect(cfg["mqtt_host"], cfg["mqtt_port"], 60)
-        client.loop_start()
-    sensor = led = fan = None
-    if not simulated:
-        from gpiozero import DistanceSensor, LED, OutputDevice
-        sensor = DistanceSensor(echo=24, trigger=23, max_distance=2)
-        led = LED(17)
-        fan = OutputDevice(27, active_high=True, initial_value=False)
+def load_config(path: str | Path | None = None) -> dict:
+    if path is None:
+        base = Path(__file__).resolve().parent
+        path = base / "config.json"
+        if not path.exists():
+            path = base / "config.example.json"
+    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    validate_config(cfg)
+    return cfg
+
+
+def validate_config(cfg: dict) -> None:
+    required = ("node_id", "mqtt_host", "mqtt_port", "mqtt_topic_prefix",
+                "publish_interval_seconds", "temperature_fan_on_c",
+                "temperature_fan_off_c", "occupancy", "spots",
+                "dht22_bcm", "fan_bcm")
+    for item in required:
+        if item not in cfg:
+            raise ValueError(f"Missing config option: {item}")
+    if cfg["publish_interval_seconds"] < 2:
+        raise ValueError("DHT22 requires publish_interval_seconds >= 2")
+    occupancy = cfg["occupancy"]
+    if not 2 < occupancy["occupied_below_cm"] < occupancy["free_above_cm"] < occupancy["max_distance_cm"]:
+        raise ValueError("Invalid occupancy thresholds")
+    if not 1 <= occupancy["confirm_samples"] <= 20:
+        raise ValueError("confirm_samples must be between 1 and 20")
+    if not cfg["spots"]:
+        raise ValueError("Configure at least one parking space")
+    pins = [cfg["fan_bcm"], cfg["dht22_bcm"]]
+    for spot_id, spot in cfg["spots"].items():
+        if not spot_id.strip() or not {"trigger_bcm", "echo_bcm", "led_bcm"} <= spot.keys():
+            raise ValueError(f"Invalid pins for {spot_id}")
+        pins.extend([spot["trigger_bcm"], spot["echo_bcm"], spot["led_bcm"]])
+    if len(pins) != len(set(pins)):
+        raise ValueError("Each GPIO BCM pin must be unique")
+    if not all(type(pin) is int and 0 <= pin <= 27 for pin in pins):
+        raise ValueError("Invalid BCM GPIO pin")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Smart Parking - Node 3")
+    parser.add_argument("--config", help="Path to a JSON configuration file")
+    parser.add_argument("--simulate", action="store_true",
+                        help="Use simulated sensors (MQTT can remain connected)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Simulate without GPIO or MQTT")
+    parser.add_argument("--offline", action="store_true",
+                        help="Disable MQTT while allowing real GPIO")
+    parser.add_argument("--once", action="store_true",
+                        help="Read exactly one cycle")
+    parser.add_argument("--cycles", type=int, help="Run exactly N cycles")
+    parser.add_argument("--interval", type=float, help="Override sampling interval (simulation only)")
+    args = parser.parse_args(argv)
+    if args.cycles is not None and args.cycles < 1:
+        parser.error("--cycles must be >= 1")
+    cfg = load_config(args.config)
+    simulated = args.simulate or args.dry_run or bool(cfg.get("simulate", False))
+    interval = cfg["publish_interval_seconds"] if args.interval is None else args.interval
+    if interval < 0 or (not simulated and interval < 2):
+        parser.error("--interval must be >= 0 in simulation, >= 2 on hardware")
+    transport = None
+    hardware = None
     try:
+        hardware = SimulatedHardware(cfg) if simulated else RealHardware(cfg)
+        controller = ParkingController(cfg)
+        if not (args.dry_run or args.offline):
+            transport = MQTTTransport(cfg, controller.handle_command)
+            transport.start()
+        count = 0
         while True:
-            distance = round(random.uniform(8, 40), 1) if simulated else round(sensor.distance * sensor.max_distance * 100, 1)
-            temperature = round(random.uniform(23, 34), 1) if simulated else None
-            humidity = round(random.uniform(40, 65), 1) if simulated else None
-            occupied = classify(distance, cfg["occupied_distance_cm"])
-            fan_on = state["fan_override"] if state["fan_override"] is not None else (temperature is not None and temperature >= cfg["temperature_fan_on_c"])
-            if led: led.value = occupied
-            if fan: fan.value = fan_on
-            payload = {"node":"node3","timestamp":int(time.time()),"spots":{"A1":{"occupied":occupied,"distance_cm":distance}},"temperature_c":temperature,"humidity_percent":humidity,"fan_on":fan_on,"simulated":simulated}
-            print(json.dumps(payload, ensure_ascii=False), flush=True)
-            if client: client.publish("parking/node3/telemetry", json.dumps(payload), qos=1)
-            if args.once: break
-            time.sleep(cfg["publish_interval_seconds"])
+            telemetry, events = controller.sample(hardware, simulated=simulated)
+            print(json.dumps(telemetry, ensure_ascii=False), flush=True)
+            if transport:
+                transport.publish(telemetry, events)
+            count += 1
+            if args.once or (args.cycles is not None and count >= args.cycles):
+                break
+            time.sleep(interval)
     except KeyboardInterrupt:
-        pass
+        print("\n[node3] Interrupted", flush=True)
     finally:
-        if fan:
-            fan.off()
-            fan.close()
-        if led: led.close()
-        if sensor: sensor.close()
-        if client:
-            client.loop_stop()
-            client.disconnect()
+        if hardware is not None:
+            hardware.close()  # Always switch off fan and LEDs
+        if transport is not None:
+            transport.stop()
+    return 0
+
 
 if __name__ == "__main__":
-    run()
+    raise SystemExit(main())

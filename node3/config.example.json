@@ -1,9 +1,35 @@
 {
+  "node_id": "node3",
+  "simulate": false,
   "mqtt_host": "127.0.0.1",
   "mqtt_port": 1883,
-  "node_id": "node3",
+  "mqtt_topic_prefix": "parking",
   "publish_interval_seconds": 2,
-  "occupied_distance_cm": 18,
+  "occupancy": {
+    "occupied_below_cm": 18,
+    "free_above_cm": 24,
+    "max_distance_cm": 200,
+    "confirm_samples": 2
+  },
+  "spots": {
+    "A1": {
+      "trigger_bcm": 23,
+      "echo_bcm": 24,
+      "led_bcm": 17
+    },
+    "A2": {
+      "trigger_bcm": 5,
+      "echo_bcm": 6,
+      "led_bcm": 22
+    },
+    "A3": {
+      "trigger_bcm": 16,
+      "echo_bcm": 20,
+      "led_bcm": 26
+    }
+  },
+  "dht22_bcm": 4,
+  "fan_bcm": 27,
   "temperature_fan_on_c": 30,
-  "simulate": false
+  "temperature_fan_off_c": 28
 }
