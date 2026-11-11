@@ -1,78 +1,151 @@
+"""Smart Parking Node 4: Raspberry Pi prepaid parking kiosk."""
+from __future__ import annotations
+
 import argparse
 import json
-import time
-import uuid
 from pathlib import Path
 
-def load_config():
-    p = Path(__file__).with_name("config.json")
-    return json.loads((p if p.exists() else Path(__file__).with_name("config.example.json")).read_text(encoding="utf-8"))
+from domain import (OfflineBackend, new_confirmation, new_request,
+                    valid_plate, valid_quote, valid_result)
+from hardware import ConsoleKiosk, DemoKiosk, RaspberryPiKiosk
+from transport import MQTTBackend
 
-def valid_plate(value):
-    value = value.strip()
-    return bool(value) and len(value) <= 20
 
-def run():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--simulate", action="store_true")
-    parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
-    cfg = load_config()
-    responses = {}
-    simulated = args.simulate or args.dry_run or cfg.get("simulate", False)
-    client = None
-    if not simulated:
-        import paho.mqtt.client as mqtt
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="parking-node4")
-        def on_connect(client, userdata, flags, reason_code, properties):
-            if not reason_code.is_failure:
-                client.subscribe("parking/node4/payment/response")
-        def on_message(client, userdata, msg):
-            try:
-                data = json.loads(msg.payload.decode())
-                if isinstance(data, dict) and data.get("request_id"):
-                    responses[data["request_id"]] = data
-            except (UnicodeDecodeError, ValueError):
-                print("Invalid response ignored")
-        client.on_connect = on_connect
-        client.on_message = on_message
-        client.connect(cfg["mqtt_host"], cfg["mqtt_port"], 60)
-        client.loop_start()
-    print("Node 4 정산 키오스크 (종료: q)")
+def load_config(path: str | Path | None = None) -> dict:
+    if path is None:
+        folder = Path(__file__).resolve().parent
+        path = folder / "config.json"
+        if not path.exists():
+            path = folder / "config.example.json"
+    config = json.loads(Path(path).read_text(encoding="utf-8"))
+    validate_config(config)
+    return config
+
+
+def validate_config(config: dict) -> None:
+    if not config["node_id"] or not config["mqtt_host"]:
+        raise ValueError("node_id and mqtt_host are required")
+    for field in ("mqtt_port", "request_timeout_seconds", "connection_timeout_seconds"):
+        if config[field] <= 0:
+            raise ValueError(f"{field} must be positive")
+    lcd = config["lcd"]
+    if lcd["cols"] < 16 or lcd["rows"] != 2:
+        raise ValueError("LCD must be at least 16x2")
+    pins = config["keypad"]["rows_bcm"] + config["keypad"]["cols_bcm"]
+    if len(pins) != 8 or len(set(pins)) != 8:
+        raise ValueError("4x4 keypad needs eight different BCM pins")
+    if not all(type(pin) is int and 0 <= pin <= 27 and pin not in (2, 3) for pin in pins):
+        raise ValueError("Keypad BCM pin configuration is invalid")
+
+
+def process_transaction(kiosk, backend, config: dict, plate: str) -> str:
+    kiosk.show("LOOKING UP CAR", plate[-16:])
+    request = new_request(config["node_id"], plate)
+    response = backend.quote(request)
+    if response is None:
+        kiosk.show("SERVER TIMEOUT", "TRY AGAIN")
+        return "timeout"
+    if not valid_quote(response, request["request_id"]):
+        kiosk.show("INVALID REPLY", "CONTACT STAFF")
+        return "invalid"
+    state = response["status"]
+    if state == "not_found":
+        kiosk.show("CAR NOT FOUND", "TRY AGAIN")
+        return "not_found"
+    if state == "already_paid":
+        kiosk.show("ALREADY PAID", "THANK YOU")
+        return "already_paid"
+    if state == "error":
+        kiosk.show("SERVER ERROR", "TRY AGAIN")
+        return "error"
+
+    fee = response["fee"]
+    if not kiosk.confirm(fee):
+        kiosk.show("CANCELLED", "NOT PAID")
+        return "cancelled"
+    kiosk.show("PROCESSING", "PLEASE WAIT")
+    result = backend.confirm(
+        new_confirmation(config["node_id"], plate, request["request_id"]))
+    # A sent confirmation request is NOT a payment acknowledgment.
+    if result is None:
+        kiosk.show("NOT CONFIRMED", "CONTACT STAFF")
+        return "timeout"
+    if not valid_result(result, request["request_id"]):
+        kiosk.show("INVALID RESULT", "CONTACT STAFF")
+        return "invalid"
+    if result["status"] == "paid":
+        kiosk.show("PAYMENT DONE", "THANK YOU")
+        return "paid"
+    kiosk.show("PAYMENT FAILED", "CONTACT STAFF")
+    return "failed"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Smart Parking - Node 4")
+    parser.add_argument("--config", help="JSON configuration path")
+    parser.add_argument("--simulate", action="store_true",
+                        help="Use console input/LCD simulation; connect to MQTT if online")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Console simulation with local fee backend (no MQTT)")
+    parser.add_argument("--offline", action="store_true",
+                        help="Local demo backend even with real keypad/LCD")
+    parser.add_argument("--demo", action="store_true",
+                        help="Non-interactive demonstration of car 1234 (implies dry-run)")
+    parser.add_argument("--once", action="store_true",
+                        help="Handle at most one valid vehicle lookup")
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+    if args.demo:
+        args.dry_run = True
+        args.once = True
+    simulation = args.simulate or args.dry_run or config.get("simulate", False)
+    offline = args.offline or args.dry_run
+    kiosk = None
+    backend = None
     try:
+        if args.demo:
+            kiosk = DemoKiosk(config, plate="1234", confirm=True)
+        elif simulation:
+            kiosk = ConsoleKiosk(config)
+        else:
+            kiosk = RaspberryPiKiosk(config)
+
+        backend = OfflineBackend(config) if offline else MQTTBackend(config)
+        if isinstance(backend, MQTTBackend):
+            backend.start()
+
+        attempts = 0
         while True:
-            plate = input("차량번호: ").strip()
-            if plate.lower() == "q": break
-            if not valid_plate(plate):
-                print("차량번호를 입력해 주세요.")
+            kiosk.show("SMART PARKING", "ENTER PLATE")
+            try:
+                plate = kiosk.get_plate()
+            except EOFError:
+                break
+            if plate is None:
+                break
+            if not valid_plate(plate, kiosk_mode=not simulation):
+                kiosk.show("INVALID PLATE", "TRY AGAIN")
+                print("[node4] Invalid plate", flush=True)
+                if args.demo:
+                    break
                 continue
-            request_id = str(uuid.uuid4())
-            request = {"node":"node4","request_id":request_id,"plate":plate,"timestamp":int(time.time())}
-            print("정산 요청:", json.dumps(request, ensure_ascii=False))
-            if client:
-                client.publish("parking/node4/payment/request", json.dumps(request, ensure_ascii=False), qos=1)
-                deadline = time.monotonic() + cfg["request_timeout_seconds"]
-                while request_id not in responses and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                response = responses.pop(request_id, None)
-                if response is None:
-                    print("서버 응답 시간 초과")
-                    continue
-            else:
-                response = {"request_id":request_id,"fee":2000,"status":"pending","message":"시뮬레이션 요금"}
-            print(f"요금: {response.get('fee')}원 / 상태: {response.get('status')} / {response.get('message','')}")
-            if response.get("status") != "pending":
-                continue
-            if input("정산 완료 처리? (y/N): ").strip().lower() == "y":
-                confirm = {"node":"node4","request_id":request_id,"plate":plate,"action":"confirm","timestamp":int(time.time())}
-                if client: client.publish("parking/node4/payment/confirm", json.dumps(confirm, ensure_ascii=False), qos=1)
-                print("정산 확인 요청 전송" if client else "시뮬레이션 정산 확인 완료")
-    except (KeyboardInterrupt, EOFError):
-        pass
+            attempts += 1
+            state = process_transaction(kiosk, backend, config, plate.strip())
+            print(json.dumps(
+                {"node": config["node_id"], "plate": plate.strip(), "result": state,
+                 "simulated": offline}, ensure_ascii=False), flush=True)
+            kiosk.pause()
+            if args.once and attempts >= 1:
+                break
+    except KeyboardInterrupt:
+        print("[node4] Stopped", flush=True)
     finally:
-        if client:
-            client.loop_stop()
-            client.disconnect()
+        if backend is not None and isinstance(backend, MQTTBackend):
+            backend.stop()
+        if kiosk is not None:
+            kiosk.close()
+    return 0
+
 
 if __name__ == "__main__":
-    run()
+    raise SystemExit(main())

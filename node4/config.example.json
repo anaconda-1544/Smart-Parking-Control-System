@@ -1,7 +1,42 @@
 {
-  "mqtt_host": "127.0.0.1",
-  "mqtt_port": 1883,
   "node_id": "node4",
   "simulate": false,
-  "request_timeout_seconds": 10
+  "mqtt_host": "127.0.0.1",
+  "mqtt_port": 1883,
+  "mqtt_topic_prefix": "parking",
+  "connection_timeout_seconds": 5,
+  "request_timeout_seconds": 10,
+  "display_hold_seconds": 2,
+  "lcd": {
+    "expander": "PCF8574",
+    "address": "0x27",
+    "port": 1,
+    "cols": 16,
+    "rows": 2
+  },
+  "keypad": {
+    "rows_bcm": [
+      5,
+      6,
+      13,
+      19
+    ],
+    "cols_bcm": [
+      12,
+      16,
+      20,
+      21
+    ]
+  },
+  "demo": {
+    "parking_minutes": {
+      "1234": 95,
+      "5678": 20,
+      "0000": 0
+    },
+    "base_minutes": 30,
+    "base_fee": 1000,
+    "step_minutes": 10,
+    "step_fee": 500
+  }
 }
