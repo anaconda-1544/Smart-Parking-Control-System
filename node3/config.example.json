@@ -1,0 +1,9 @@
+{
+  "mqtt_host": "127.0.0.1",
+  "mqtt_port": 1883,
+  "node_id": "node3",
+  "publish_interval_seconds": 2,
+  "occupied_distance_cm": 18,
+  "temperature_fan_on_c": 30,
+  "simulate": false
+}
