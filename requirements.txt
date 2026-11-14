@@ -1,5 +1,0 @@
-opencv-python
-numpy
-paho-mqtt>=2.0
-pytesseract
-pyserial
