@@ -1,0 +1,475 @@
+import json
+import threading
+import time
+from datetime import datetime
+from flask import Flask, jsonify, render_template_string, request
+import paho.mqtt.client as mqtt
+from db_manager import DBManager
+
+# ==========================================
+# 1. GPIO 하드웨어 매핑 (BCM 핀 번호)
+# ==========================================
+LED_RED = 17     # 경보 / 만차 / 출차거부
+LED_GREEN = 27   # 정상 입출차 승인
+LED_BLUE = 22    # 대기 / 안내
+BUZZER = 18      # 경보 부저 (PWM 가능)
+BTN_EMERGENCY = 23 # 비상 개방 스위치 (Pull-up)
+
+GPIO_AVAILABLE = False
+try:
+    import RPi.GPIO as GPIO
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setwarnings(False)
+    GPIO.setup(LED_RED, GPIO.OUT, initial=GPIO.LOW)
+    GPIO.setup(LED_GREEN, GPIO.OUT, initial=GPIO.LOW)
+    GPIO.setup(LED_BLUE, GPIO.OUT, initial=GPIO.LOW)
+    GPIO.setup(BUZZER, GPIO.OUT, initial=GPIO.LOW)
+    GPIO.setup(BTN_EMERGENCY, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+    GPIO_AVAILABLE = True
+    print("[HW] GPIO 초기화 성공 (물리 제어 활성화)")
+except Exception as e:
+    print(f"[HW] GPIO 비활성화 모드 (가상 시뮬레이션 가능): {e}")
+
+# ==========================================
+# 2. 서버 메모리 캐시 및 DB 초기화
+# ==========================================
+db = DBManager()
+
+# 4.3 지하 환경 상태 관리 규격 메모리 객체
+env_state = {
+    "temp": 24.0,
+    "humi": 50.0,
+    "is_warning": False,
+    "fan_on": False,
+    "mode": "AUTO"  # 'AUTO' 또는 'MANUAL'
+}
+
+# ==========================================
+# 3. MQTT 핸들러 및 비즈니스 로직
+# ==========================================
+try:
+    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+except Exception:
+    mqtt_client = mqtt.Client()
+
+def trigger_hw_feedback(led_pin, duration=1.0, beep=False):
+    """관제실 LED 및 부저 피드백 제어 스레드"""
+    if not GPIO_AVAILABLE:
+        return
+    def _run():
+        GPIO.output(led_pin, GPIO.HIGH)
+        if beep:
+            GPIO.output(BUZZER, GPIO.HIGH)
+        time.sleep(duration)
+        GPIO.output(led_pin, GPIO.LOW)
+        if beep:
+            GPIO.output(BUZZER, GPIO.LOW)
+    threading.Thread(target=_run, daemon=True).start()
+
+def on_connect(client, userdata, flags, rc, properties=None):
+    print("[MQTT] 브로커 연결 성공. 토픽 구독 시작...")
+    # 구독 토픽 등록
+    client.subscribe("parking/gate/entry")
+    client.subscribe("parking/gate/exit")
+    client.subscribe("parking/slot/status")
+    client.subscribe("parking/env/warning")
+    client.subscribe("parking/pay/query")
+    client.subscribe("parking/pay/done")
+
+def on_message(client, userdata, msg):
+    topic = msg.topic
+    try:
+        payload = json.loads(msg.payload.decode("utf-8"))
+    except Exception:
+        print(f"[MQTT] 잘못된 JSON 수신: {topic}")
+        return
+
+    print(f"[MQTT 수신] {topic}: {payload}")
+
+    # ----------------------------------------------------
+    # 토픽 1: parking/gate/entry (Node 2 -> Node 1) 입차 요청
+    # ----------------------------------------------------
+    if topic == "parking/gate/entry":
+        car_num = payload.get("car_num", "").strip()
+        available_slot = db.get_available_slot()
+
+        if available_slot:
+            # 빈자리 있음 -> 입차 승인
+            db.create_session(car_num, available_slot)
+            resp = {"cmd": "OPEN", "reason": "ENTRY_OK"}
+            client.publish("parking/gate/control", json.dumps(resp))
+            
+            # Node 3에 자리 유도 명령 전송 (토픽 4)
+            db.set_guide_flag(available_slot, True)
+            guide_msg = {"slot_id": available_slot, "guide_on": True, "car_num": car_num}
+            client.publish("parking/slot/guide", json.dumps(guide_msg))
+
+            trigger_hw_feedback(LED_GREEN, 1.5)
+            print(f"[*] 입차 승인: {car_num} -> {available_slot}")
+        else:
+            # 만차 거부 (토픽 3 & 규격 6.2)
+            resp = {"cmd": "DENY", "reason": "FULL"}
+            client.publish("parking/gate/control", json.dumps(resp))
+            trigger_hw_feedback(LED_RED, 2.0, beep=True)
+            print(f"[!] 만차로 입차 거부: {car_num}")
+
+    # ----------------------------------------------------
+    # 토픽 2: parking/gate/exit (Node 2 -> Node 1) 출차 요청
+    # ----------------------------------------------------
+    elif topic == "parking/gate/exit":
+        car_num = payload.get("car_num", "").strip()
+        session = db.get_active_session(car_num)
+
+        if session and session.get("paid", False):
+            # 정산 완료 차량 -> 출차 승인
+            db.close_session(car_num)
+            resp = {"cmd": "OPEN", "reason": "EXIT_OK"}
+            client.publish("parking/gate/control", json.dumps(resp))
+            trigger_hw_feedback(LED_GREEN, 1.5)
+            print(f"[*] 출차 승인: {car_num}")
+        else:
+            # 미정산 차량 출차 거부 (규격 6.2)
+            resp = {"cmd": "DENY", "reason": "UNPAID"}
+            client.publish("parking/gate/control", json.dumps(resp))
+            trigger_hw_feedback(LED_RED, 2.0, beep=True)
+            print(f"[!] 미정산 출차 거부: {car_num}")
+
+    # ----------------------------------------------------
+    # 토픽 5: parking/slot/status (Node 3 -> Node 1) 주차면 점유
+    # ----------------------------------------------------
+    elif topic == "parking/slot/status":
+        slot_id = payload.get("slot_id", "A1")
+        status = payload.get("status", "EMPTY")
+        distance_cm = payload.get("distance_cm", 0.0)
+
+        car_num = ""
+        if status == "OCCUPIED":
+            # 가장 최근 입차한 세션 차량 번호 매핑
+            active_s = db.sessions.search(lambda s: s.get("slot_id") == slot_id and s.get("state") == "PARKED")
+            if active_s:
+                car_num = active_s[-1].get("car_num", "")
+            # 주차 완료되었으므로 유도 플래그 끄기
+            db.set_guide_flag(slot_id, False)
+
+        db.update_slot_status(slot_id, status, distance_cm, car_num)
+        print(f"[*] 주차면 상태 갱신: {slot_id} = {status} ({distance_cm}cm)")
+
+    # ----------------------------------------------------
+    # 토픽 6: parking/env/warning (Node 3 -> Node 1) 환경 보고
+    # ----------------------------------------------------
+    elif topic == "parking/env/warning":
+        env_state["temp"] = payload.get("temp", 24.0)
+        env_state["humi"] = payload.get("humi", 50.0)
+        env_state["is_warning"] = payload.get("is_warning", False)
+        env_state["fan_on"] = payload.get("fan_on", False)
+
+        if env_state["is_warning"]:
+            trigger_hw_feedback(LED_RED, 0.5, beep=True)
+
+    # ----------------------------------------------------
+    # 토픽 8: parking/pay/query (Node 4 -> Node 1) 요금 조회
+    # ----------------------------------------------------
+    elif topic == "parking/pay/query":
+        car_num = payload.get("car_num", "").strip()
+        session = db.get_active_session(car_num)
+
+        if session:
+            dur_min, fee, k_time = db.calculate_fee_info(session["entry_time"])
+            resp = {
+                "car_num": car_num,
+                "found": True,
+                "entry_time": k_time,
+                "duration_min": dur_min,
+                "fee": fee,
+                "paid": session.get("paid", False)
+            }
+        else:
+            # 규격 6.1: 미검색 Null Object 응답
+            resp = {
+                "car_num": car_num,
+                "found": False,
+                "entry_time": "-",
+                "duration_min": 0,
+                "fee": 0,
+                "paid": False
+            }
+        client.publish("parking/pay/response", json.dumps(resp))
+        print(f"[*] 키오스크 응답 발행: {resp}")
+
+    # ----------------------------------------------------
+    # 토픽 10: parking/pay/done (Node 4 -> Node 1) 결제 완료
+    # ----------------------------------------------------
+    elif topic == "parking/pay/done":
+        car_num = payload.get("car_num", "").strip()
+        paid_fee = payload.get("paid_fee", 0)
+        db.process_payment(car_num, paid_fee)
+        trigger_hw_feedback(LED_BLUE, 1.0)
+        print(f"[*] 사전 정산 완료: {car_num} ({paid_fee}원)")
+
+mqtt_client.on_connect = on_connect
+mqtt_client.on_message = on_message
+
+# ==========================================
+# 4. 관제실 물리 비상 버튼 인터럽트 리스너
+# ==========================================
+def emergency_button_watcher():
+    if not GPIO_AVAILABLE:
+        return
+    while True:
+        # 풀업 저항 상태이므로 버튼 누르면 LOW
+        if GPIO.input(BTN_EMERGENCY) == GPIO.LOW:
+            print("[EMERGENCY] 관제실 물리 비상 개방 스위치 눌림!")
+            resp = {"cmd": "OPEN", "reason": "EMERGENCY"}
+            mqtt_client.publish("parking/gate/control", json.dumps(resp))
+            trigger_hw_feedback(LED_GREEN, 3.0)
+            time.sleep(1.0) # 디바운스
+        time.sleep(0.1)
+
+threading.Thread(target=emergency_button_watcher, daemon=True).start()
+
+# ==========================================
+# 5. 관제 Flask 웹 서버 (포트 8080)
+# ==========================================
+app = Flask(__name__)
+
+HTML_DASHBOARD = """
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>스마트 주차 관제 콘솔 (Node 1)</title>
+    <style>
+        body { font-family: Arial, sans-serif; background: #1a1e24; color: #fff; margin: 20px; }
+        .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+        .sync-badge { font-size: 13px; color: #9aa5b1; background: #2c323d; padding: 6px 12px; border-radius: 6px; }
+        .card { background: #2c323d; padding: 15px; border-radius: 8px; margin-bottom: 15px; }
+        .grid { display: flex; gap: 15px; flex-wrap: wrap; }
+        .col { flex: 1; min-width: 300px; }
+        .btn { padding: 10px 18px; background: #e74c3c; color: white; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; }
+        .btn:hover { opacity: 0.9; }
+        .btn-fan { background: #3498db; }
+        .btn-cam { background: #2ecc71; padding: 7px 14px; }
+        .cam-bar { display: flex; gap: 8px; margin: 10px 0; }
+        .cam-bar input { flex: 1; padding: 7px 10px; border-radius: 5px; border: 1px solid #444; background: #1a1e24; color: #fff; }
+        .cam-box { background: #000; width: 100%; min-height: 180px; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: #888; overflow: hidden; }
+        .cam-box img { width: 100%; max-height: 260px; object-fit: contain; display: none; }
+        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+        th, td { border: 1px solid #444; padding: 8px; text-align: center; }
+        th { background: #3a414e; }
+        .badge { padding: 4px 8px; border-radius: 4px; font-weight: bold; font-size: 12px; }
+        .empty { background: #27ae60; }
+        .occupied { background: #e74c3c; }
+        .guide { background: #f39c12; color: #111; }
+        .warning { color: #f1c40f; font-weight: bold; }
+        .toast { position: fixed; bottom: 20px; right: 20px; background: #2ecc71; color: #111; padding: 10px 16px; border-radius: 6px; font-weight: bold; display: none; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h2 style="margin:0;">🚗 스마트 주차 관제 시스템 (Node 1 메인 콘솔)</h2>
+        <div class="sync-badge">실시간 동기화: <span id="last-sync">-</span></div>
+    </div>
+
+    <div class="grid">
+        <div class="col card">
+            <h3>지하 1층 환경 모니터링 (Node 3)</h3>
+            <p>온도: <b id="env-temp">{{ env.temp }}</b> °C / 습도: <b id="env-humi">{{ env.humi }}</b> %</p>
+            <p>경보 상태: <span id="env-warn" class="{{ 'warning' if env.is_warning else '' }}">{{ '경보 발령 (임계치 초과)' if env.is_warning else '정상' }}</span></p>
+            <p>환기팬 상태: <b id="env-fan">{{ 'ON' if env.fan_on else 'OFF' }}</b> (모드: <span id="env-mode">{{ env.mode }}</span>)</p>
+            <button type="button" class="btn btn-fan" onclick="toggleFan()">환기팬 원격 강제 제어</button>
+        </div>
+
+        <div class="col card">
+            <h3>관제실 비상 제어 및 스트리밍 (Node 2)</h3>
+            <button type="button" class="btn" onclick="emergencyOpen()">🚨 차단기 비상 강제 개방</button>
+            <div class="cam-bar">
+                <input id="node2-ip" type="text" placeholder="Node 2 IP 입력 (예: 192.168.137.150)">
+                <button type="button" class="btn btn-cam" onclick="connectCam()">영상 연결</button>
+            </div>
+            <div class="cam-box">
+                <img id="cam-stream" alt="Node 2 실시간 영상">
+                <span id="cam-placeholder">[HTTP 영상 스트림 대기 중: Node 2 IP 입력 후 연결]</span>
+            </div>
+        </div>
+    </div>
+
+    <div class="card">
+        <h3>실시간 주차면 상태 (parking_slots)</h3>
+        <table>
+            <thead>
+                <tr><th>구역 ID</th><th>상태</th><th>주차 차량</th><th>감지 거리</th><th>유도 플래그</th><th>최종 갱신</th></tr>
+            </thead>
+            <tbody id="slots-body">
+                {% for s in slots %}
+                <tr>
+                    <td><b>{{ s.slot_id }}</b></td>
+                    <td><span class="badge {{ 'occupied' if s.status == 'OCCUPIED' else 'empty' }}">{{ s.status }}</span></td>
+                    <td>{{ s.car_num if s.car_num else '-' }}</td>
+                    <td>{{ s.distance_cm }} cm</td>
+                    <td><span class="badge {{ 'guide' if s.guide_on else '' }}">{{ 'ON' if s.guide_on else 'OFF' }}</span></td>
+                    <td>{{ s.updated_at }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <div class="card">
+        <h3>차량 입출차 세션 내역 (parking_sessions)</h3>
+        <table>
+            <thead>
+                <tr><th>세션 ID</th><th>차량번호</th><th>배정구역</th><th>입차일시</th><th>정산여부</th><th>결제요금</th><th>정산일시</th><th>출차일시</th><th>상태</th></tr>
+            </thead>
+            <tbody id="sessions-body">
+                {% for item in sessions %}
+                <tr>
+                    <td>{{ item.session_id }}</td>
+                    <td><b>{{ item.car_num }}</b></td>
+                    <td>{{ item.slot_id }}</td>
+                    <td>{{ item.entry_time }}</td>
+                    <td>{{ '완료' if item.paid else '미정산' }}</td>
+                    <td>{{ item.paid_fee }}원</td>
+                    <td>{{ item.paid_time if item.paid_time else '-' }}</td>
+                    <td>{{ item.exit_time if item.exit_time else '-' }}</td>
+                    <td>{{ item.state }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <div id="toast" class="toast"></div>
+
+    <script>
+        function showToast(msg) {
+            const t = document.getElementById('toast');
+            t.textContent = msg;
+            t.style.display = 'block';
+            setTimeout(() => { t.style.display = 'none'; }, 2000);
+        }
+
+        async function emergencyOpen() {
+            const res = await fetch('/api/emergency_open', { method: 'POST' });
+            const data = await res.json();
+            showToast(data.message || '비상 개방 명령 전송 완료');
+            fetchStatus();
+        }
+
+        async function toggleFan() {
+            const res = await fetch('/api/fan_toggle', { method: 'POST' });
+            const data = await res.json();
+            showToast(data.message || '환기팬 제어 전송 완료');
+            fetchStatus();
+        }
+
+        function connectCam() {
+            const ip = document.getElementById('node2-ip').value.trim();
+            if (!ip) return;
+            localStorage.setItem('node2_ip', ip);
+            const img = document.getElementById('cam-stream');
+            const ph = document.getElementById('cam-placeholder');
+            img.onload = () => { img.style.display = 'block'; ph.style.display = 'none'; };
+            img.onerror = () => {
+                img.style.display = 'none';
+                ph.style.display = 'block';
+                ph.textContent = `[연결 대기/실패] http://${ip}:5000/video_feed`;
+            };
+            img.src = `http://${ip}:5000/video_feed`;
+        }
+
+        async function fetchStatus() {
+            try {
+                const res = await fetch('/api/status');
+                const data = await res.json();
+
+                document.getElementById('env-temp').textContent = data.env.temp;
+                document.getElementById('env-humi').textContent = data.env.humi;
+                const warnEl = document.getElementById('env-warn');
+                warnEl.textContent = data.env.is_warning ? '경보 발령 (임계치 초과)' : '정상';
+                warnEl.className = data.env.is_warning ? 'warning' : '';
+                document.getElementById('env-fan').textContent = data.env.fan_on ? 'ON' : 'OFF';
+                document.getElementById('env-mode').textContent = data.env.mode;
+
+                const slotsBody = document.getElementById('slots-body');
+                slotsBody.innerHTML = data.slots.map(s => `
+                    <tr>
+                        <td><b>${s.slot_id}</b></td>
+                        <td><span class="badge ${s.status === 'OCCUPIED' ? 'occupied' : 'empty'}">${s.status}</span></td>
+                        <td>${s.car_num || '-'}</td>
+                        <td>${s.distance_cm} cm</td>
+                        <td><span class="badge ${s.guide_on ? 'guide' : ''}">${s.guide_on ? 'ON' : 'OFF'}</span></td>
+                        <td>${s.updated_at}</td>
+                    </tr>
+                `).join('');
+
+                const sessionsBody = document.getElementById('sessions-body');
+                sessionsBody.innerHTML = [...data.sessions].reverse().map(item => `
+                    <tr>
+                        <td>${item.session_id}</td>
+                        <td><b>${item.car_num}</b></td>
+                        <td>${item.slot_id}</td>
+                        <td>${item.entry_time}</td>
+                        <td>${item.paid ? '완료' : '미정산'}</td>
+                        <td>${item.paid_fee}원</td>
+                        <td>${item.paid_time || '-'}</td>
+                        <td>${item.exit_time || '-'}</td>
+                        <td>${item.state}</td>
+                    </tr>
+                `).join('');
+
+                document.getElementById('last-sync').textContent = new Date().toLocaleTimeString('ko-KR');
+            } catch (e) {
+                console.error('상태 동기화 오류:', e);
+            }
+        }
+
+        window.addEventListener('DOMContentLoaded', () => {
+            const savedIp = localStorage.getItem('node2_ip');
+            if (savedIp) {
+                document.getElementById('node2-ip').value = savedIp;
+                connectCam();
+            }
+            fetchStatus();
+            setInterval(fetchStatus, 1500);
+        });
+    </script>
+</body>
+</html>
+"""
+
+@app.route("/")
+def dashboard():
+    slots = db.slots.all()
+    sessions = db.sessions.all()
+    return render_template_string(HTML_DASHBOARD, slots=slots, sessions=sessions, env=env_state)
+
+@app.route("/api/status")
+def api_status():
+    return jsonify({
+        "slots": db.slots.all(),
+        "sessions": db.sessions.all(),
+        "env": env_state
+    })
+
+@app.route("/api/emergency_open", methods=["POST"])
+def api_emergency_open():
+    resp = {"cmd": "OPEN", "reason": "EMERGENCY"}
+    mqtt_client.publish("parking/gate/control", json.dumps(resp))
+    trigger_hw_feedback(LED_GREEN, 2.0)
+    return jsonify({"ok": True, "message": "🚨 차단기 비상 개방 명령 전송 완료"})
+
+@app.route("/api/fan_toggle", methods=["POST"])
+def api_fan_toggle():
+    new_cmd = "OFF" if env_state["fan_on"] else "ON"
+    ctrl_msg = {"fan_cmd": new_cmd, "mode": "MANUAL"}
+    mqtt_client.publish("parking/env/control", json.dumps(ctrl_msg))
+    env_state["fan_on"] = (new_cmd == "ON")
+    env_state["mode"] = "MANUAL"
+    return jsonify({"ok": True, "fan_on": env_state["fan_on"], "message": f"환기팬 {new_cmd} 명령 전송 완료"})
+
+if __name__ == "__main__":
+    # MQTT 브로커 연결 시작
+    mqtt_client.connect("localhost", 1883, 60)
+    mqtt_client.loop_start()
+    print("=== [Node 1 메인 관제 서버 가동 (포트 8080)] ===")
+    app.run(host="0.0.0.0", port=8080, debug=False)
