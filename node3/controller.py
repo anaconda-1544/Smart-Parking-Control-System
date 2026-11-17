@@ -68,6 +68,13 @@ def parse_fan_command(payload: object) -> str | None:
     """Support {"fan": true/false/"auto"} and {"fan_mode": "on/off/auto"}."""
     if not isinstance(payload, dict):
         return None
+    if payload.get("mode") == "AUTO":
+        return "auto"
+    if "fan_cmd" in payload:
+        value = payload["fan_cmd"]
+        return {"ON": "on", "OFF": "off", "AUTO": "auto"}.get(value) if type(value) is str else None
+    if payload.get("mode") == "AUTO" and "fan" not in payload and "fan_mode" not in payload:
+        return "auto"
     if "fan_mode" in payload:
         value = payload["fan_mode"]
         return value if type(value) is str and value in ("on", "off", "auto") else None
@@ -80,32 +87,40 @@ def parse_fan_command(payload: object) -> str | None:
 
 
 class FanController:
-    def __init__(self, on_c: float, off_c: float):
-        if off_c >= on_c:
-            raise ValueError("temperature_fan_off_c must be less than temperature_fan_on_c")
-        self.on_c = on_c
-        self.off_c = off_c
-        self.mode = "auto"
-        self.active = False
+    """Independent temperature/humidity hysteresis; either can request ventilation."""
+    def __init__(self, on_c, off_c, humidity_on=70, humidity_off=65):
+        if not off_c < on_c or not 0 <= humidity_off < humidity_on <= 100:
+            raise ValueError("Invalid fan hysteresis thresholds")
+        self.on_c, self.off_c = on_c, off_c
+        self.humidity_on, self.humidity_off = humidity_on, humidity_off
+        self.mode, self.active = "auto", False
+        self._hot = self._humid = False
 
-    def set_mode(self, mode: str):
+    def set_mode(self, mode):
         if mode not in ("on", "off", "auto"):
-            raise ValueError("invalid fan mode")
+            raise ValueError("Invalid fan mode")
         if self.mode != "auto" and mode == "auto":
-            self.active = False  # Do not carry a manual ON into the auto dead-band
+            self._hot = self._humid = False
+            self.active = False
         self.mode = mode
 
-    def update(self, temperature_c: float | None) -> bool:
-        if self.mode == "on":
-            self.active = True
-        elif self.mode == "off":
-            self.active = False
-        elif temperature_c is None or not math.isfinite(temperature_c):
-            self.active = False  # Safe default when the temperature sensor fails
+    def update(self, temperature_c, humidity_percent=None):
+        if self.mode != "auto":
+            self.active = self.mode == "on"
+            return self.active
+        if temperature_c is None or not math.isfinite(temperature_c):
+            self._hot = False
         elif temperature_c >= self.on_c:
-            self.active = True
+            self._hot = True
         elif temperature_c <= self.off_c:
-            self.active = False
+            self._hot = False
+        if humidity_percent is None or not math.isfinite(humidity_percent):
+            self._humid = False
+        elif humidity_percent >= self.humidity_on:
+            self._humid = True
+        elif humidity_percent <= self.humidity_off:
+            self._humid = False
+        self.active = self._hot or self._humid
         return self.active
 
 
@@ -121,9 +136,12 @@ class ParkingController:
             for spot_id in config["spots"]
         }
         self.fan = FanController(
-            config["temperature_fan_on_c"], config["temperature_fan_off_c"])
+            config["temperature_fan_on_c"], config["temperature_fan_off_c"],
+            config.get("humidity_fan_on_percent", 70), config.get("humidity_fan_off_percent", 65))
         self._lock = threading.Lock()
         self._last_states = {spot_id: None for spot_id in config["spots"]}
+        self._guides = {spot_id: False for spot_id in config["spots"]}
+        self._cycle = 0
 
     def handle_command(self, payload: object) -> bool:
         mode = parse_fan_command(payload)
@@ -131,6 +149,17 @@ class ParkingController:
             return False
         with self._lock:
             self.fan.set_mode(mode)
+        return True
+
+    def handle_guide(self, payload: object) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        spot_id = payload.get("slot_id")
+        guide_on = payload.get("guide_on")
+        if not isinstance(spot_id, str) or spot_id not in self._guides or type(guide_on) is not bool:
+            return False
+        with self._lock:
+            self._guides[spot_id] = guide_on
         return True
 
     def sample(self, hardware, simulated: bool = False) -> tuple[dict, list[dict]]:
@@ -145,8 +174,19 @@ class ParkingController:
                 distance = None
             result = self.detectors[spot_id].update(
                 distance, self.config["occupancy"]["max_distance_cm"])
+            with self._lock:
+                if result["occupied"] is True:
+                    self._guides[spot_id] = False
+                guide_on = self._guides[spot_id]
+            result["guide_on"] = guide_on
             spots[spot_id] = result
-            hardware.set_spot_led(spot_id, result["occupied"] is True)
+            # Solid LED for occupied, flashing LED for guided available space.
+            led_on = (result["occupied"] is True or
+                      (result["occupied"] is False and guide_on and self._cycle % 2 == 0))
+            if hasattr(hardware, "set_spot_indicator"):
+                hardware.set_spot_indicator(spot_id, result["occupied"], guide_on)
+            else:
+                hardware.set_spot_led(spot_id, led_on)
             old = self._last_states[spot_id]
             if old != result["occupied"]:
                 events.append({"node": self.config["node_id"], "timestamp": timestamp,
@@ -165,9 +205,13 @@ class ParkingController:
             temperature, humidity = None, None
 
         with self._lock:
-            fan_on = self.fan.update(temperature)
+            fan_on = self.fan.update(temperature, humidity)
             fan_mode = self.fan.mode
-        hardware.set_fan(fan_on)
+        duty = self.config.get("fan_duty_cycle", 1.0) if fan_on else 0.0
+        if hasattr(hardware, "set_fan_duty"):
+            hardware.set_fan_duty(duty)
+        else:
+            hardware.set_fan(fan_on)
         payload = {
             "node": self.config["node_id"],
             "timestamp": timestamp,
@@ -179,7 +223,12 @@ class ParkingController:
             "humidity_percent": round(humidity, 1) if humidity is not None else None,
             "fan_on": fan_on,
             "fan_mode": fan_mode,
+            "fan_duty_cycle": duty,
+            "environment_sensor_ok": temperature is not None and humidity is not None,
+            "is_warning": ((temperature is not None and temperature >= self.config.get("warning_temperature_c", 35))
+                           or (humidity is not None and humidity >= self.config.get("warning_humidity_percent", 80))),
             "simulated": simulated,
         }
+        self._cycle += 1
         hardware.advance()
         return payload, events

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 
@@ -30,8 +31,16 @@ def validate_config(cfg: dict) -> None:
     for item in required:
         if item not in cfg:
             raise ValueError(f"Missing config option: {item}")
-    if cfg["publish_interval_seconds"] < 2:
+    if type(cfg["publish_interval_seconds"]) not in (int, float) or not math.isfinite(cfg["publish_interval_seconds"]) or cfg["publish_interval_seconds"] < 2:
         raise ValueError("DHT22 requires publish_interval_seconds >= 2")
+    duty = cfg.get("fan_duty_cycle", 1.0)
+    if type(duty) not in (int, float) or not math.isfinite(duty) or not 0 <= duty <= 1:
+        raise ValueError("fan_duty_cycle must be between 0 and 1")
+    if not cfg.get("fan_pwm_enabled", False) and duty != 1:
+        raise ValueError("Partial fan duty requires fan_pwm_enabled")
+    frequency = cfg.get("fan_pwm_hz", 100)
+    if type(frequency) not in (int, float) or not math.isfinite(frequency) or frequency <= 0:
+        raise ValueError("fan_pwm_hz must be positive")
     occupancy = cfg["occupancy"]
     if not 2 < occupancy["occupied_below_cm"] < occupancy["free_above_cm"] < occupancy["max_distance_cm"]:
         raise ValueError("Invalid occupancy thresholds")
@@ -44,6 +53,8 @@ def validate_config(cfg: dict) -> None:
         if not spot_id.strip() or not {"trigger_bcm", "echo_bcm", "led_bcm"} <= spot.keys():
             raise ValueError(f"Invalid pins for {spot_id}")
         pins.extend([spot["trigger_bcm"], spot["echo_bcm"], spot["led_bcm"]])
+        if spot.get("green_led_bcm") is not None:
+            pins.append(spot["green_led_bcm"])
     if len(pins) != len(set(pins)):
         raise ValueError("Each GPIO BCM pin must be unique")
     if not all(type(pin) is int and 0 <= pin <= 27 for pin in pins):
@@ -53,6 +64,8 @@ def validate_config(cfg: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Smart Parking - Node 3")
     parser.add_argument("--config", help="Path to a JSON configuration file")
+    parser.add_argument("--scenario", choices=("mixed", "humidity", "fault"), default="mixed",
+                        help="Repeatable synthetic readings; only used in simulation")
     parser.add_argument("--simulate", action="store_true",
                         help="Use simulated sensors (MQTT can remain connected)")
     parser.add_argument("--dry-run", action="store_true",
@@ -68,8 +81,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--cycles must be >= 1")
     cfg = load_config(args.config)
     simulated = args.simulate or args.dry_run or bool(cfg.get("simulate", False))
+    if args.scenario != "mixed" and not simulated:
+        parser.error("--scenario requires simulated sensors")
+    cfg["simulation_scenario"] = args.scenario
     interval = cfg["publish_interval_seconds"] if args.interval is None else args.interval
-    if interval < 0 or (not simulated and interval < 2):
+    if not math.isfinite(interval) or interval < 0 or (not simulated and interval < 2):
         parser.error("--interval must be >= 0 in simulation, >= 2 on hardware")
     transport = None
     hardware = None
@@ -77,8 +93,10 @@ def main(argv: list[str] | None = None) -> int:
         hardware = SimulatedHardware(cfg) if simulated else RealHardware(cfg)
         controller = ParkingController(cfg)
         if not (args.dry_run or args.offline):
-            transport = MQTTTransport(cfg, controller.handle_command)
+            transport = MQTTTransport(cfg, controller.handle_command, controller.handle_guide)
             transport.start()
+            if not transport.wait_ready(5) and args.once:
+                raise RuntimeError("MQTT broker connection timed out")
         count = 0
         while True:
             telemetry, events = controller.sample(hardware, simulated=simulated)
@@ -92,10 +110,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n[node3] Interrupted", flush=True)
     finally:
-        if hardware is not None:
-            hardware.close()  # Always switch off fan and LEDs
-        if transport is not None:
-            transport.stop()
+        try:
+            if hardware is not None:
+                hardware.close()
+        finally:
+            if transport is not None:
+                transport.stop()
     return 0
 
 

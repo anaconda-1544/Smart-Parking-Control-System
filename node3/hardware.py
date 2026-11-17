@@ -16,12 +16,19 @@ class SimulatedHardware:
         self.step = 0
         self.leds = {}
         self.fan_on = False
+        self.indicators = {}
+        self.fan_duty = 0.0
 
     def read_distance_cm(self, spot_id: str) -> float:
         seq = self.DISTANCES.get(spot_id, (40, 40, 12, 12, 40, 40, 40, 40))
         return float(seq[self.step % len(seq)])
 
     def read_environment(self) -> tuple[float, float]:
+        scenario = self.config.get("simulation_scenario", "mixed")
+        if scenario == "humidity":
+            return 25.0, float((55, 72, 75, 68, 64, 55)[self.step % 6])
+        if scenario == "fault":
+            return (None, None) if self.step % 3 == 1 else (25.0, 55.0)
         return float(self.TEMPERATURES[self.step % len(self.TEMPERATURES)]), 55.0
 
     def set_spot_led(self, spot_id: str, occupied: bool) -> None:
@@ -30,12 +37,23 @@ class SimulatedHardware:
     def set_fan(self, on: bool) -> None:
         self.fan_on = on
 
+    def set_spot_indicator(self, spot_id, occupied, guide_on):
+        self.indicators[spot_id] = {"red": occupied is True, "green": occupied is False,
+                                    "blink": occupied is False and guide_on}
+        self.leds[spot_id] = occupied is True
+
+    def set_fan_duty(self, duty):
+        self.fan_duty = duty
+        self.fan_on = duty > 0
+
     def advance(self) -> None:
         self.step += 1
 
     def close(self) -> None:
         self.set_fan(False)
+        self.fan_duty = 0.0
         for spot_id in self.config["spots"]:
+            self.indicators[spot_id] = {"red": False, "green": False, "blink": False}
             self.set_spot_led(spot_id, False)
 
 
@@ -44,7 +62,7 @@ class RealHardware:
 
     def __init__(self, config: dict):
         try:
-            from gpiozero import DistanceSensor, LED, OutputDevice
+            from gpiozero import DistanceSensor, LED, OutputDevice, PWMOutputDevice
             import board
             import adafruit_dht
         except ImportError as exc:
@@ -54,6 +72,8 @@ class RealHardware:
 
         self.sensors = {}
         self.leds = {}
+        self.green_leds = {}
+        self._indicators = {}
         self.fan = None
         self.dht = None
         try:
@@ -65,8 +85,13 @@ class RealHardware:
                     max_distance=config["occupancy"]["max_distance_cm"] / 100,
                     queue_len=3, partial=True)
                 self.leds[spot_id] = LED(pins["led_bcm"])
-            self.fan = OutputDevice(
-                config["fan_bcm"], active_high=True, initial_value=False)
+                if pins.get("green_led_bcm") is not None:
+                    self.green_leds[spot_id] = LED(pins["green_led_bcm"])
+            if config.get("fan_pwm_enabled", False):
+                self.fan = PWMOutputDevice(config["fan_bcm"], frequency=config.get("fan_pwm_hz", 100),
+                                           initial_value=0)
+            else:
+                self.fan = OutputDevice(config["fan_bcm"], active_high=True, initial_value=False)
             dht_pin = getattr(board, f"D{config['dht22_bcm']}")
             self.dht = adafruit_dht.DHT22(dht_pin, use_pulseio=False)
         except Exception:
@@ -100,6 +125,27 @@ class RealHardware:
         else:
             self.fan.off()
 
+    def set_fan_duty(self, duty):
+        self.fan.value = duty
+
+    def set_spot_indicator(self, spot_id, occupied, guide_on):
+        state = (occupied, guide_on)
+        if self._indicators.get(spot_id) == state:
+            return
+        self._indicators[spot_id] = state
+        red, green = self.leds[spot_id], self.green_leds.get(spot_id)
+        red.off()
+        if green is not None:
+            green.off()
+        if occupied is True:
+            red.on()
+        elif occupied is False:
+            indicator = green if green is not None else red
+            if guide_on:
+                indicator.blink(on_time=0.5, off_time=0.5, background=True)
+            elif green is not None:
+                green.on()
+
     def advance(self) -> None:
         pass
 
@@ -107,7 +153,7 @@ class RealHardware:
         if self.fan is not None:
             self.fan.off()
             self.fan.close()
-        for led in self.leds.values():
+        for led in list(self.leds.values()) + list(self.green_leds.values()):
             led.off()
             led.close()
         for sensor in self.sensors.values():
