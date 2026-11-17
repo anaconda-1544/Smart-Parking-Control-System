@@ -30,13 +30,13 @@
   },
   "demo": {
     "parking_minutes": {
-      "1234": 95,
-      "5678": 20,
-      "0000": 0
-    },
-    "base_minutes": 30,
-    "base_fee": 1000,
-    "step_minutes": 10,
-    "step_fee": 500
-  }
+      "12가1234": 95,
+      "34나5678": 20,
+      "56다0000": 0,
+      "78라9999": 10,
+      "90마9999": 40
+    }
+  },
+  "node1_status_url": "http://127.0.0.1:8080/api/status",
+  "quote_ttl_seconds": 120
 }
