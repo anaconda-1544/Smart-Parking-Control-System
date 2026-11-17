@@ -15,21 +15,31 @@
     "A1": {
       "trigger_bcm": 23,
       "echo_bcm": 24,
-      "led_bcm": 17
+      "led_bcm": 17,
+      "green_led_bcm": 12
     },
     "A2": {
       "trigger_bcm": 5,
       "echo_bcm": 6,
-      "led_bcm": 22
+      "led_bcm": 22,
+      "green_led_bcm": 13
     },
     "A3": {
       "trigger_bcm": 16,
       "echo_bcm": 20,
-      "led_bcm": 26
+      "led_bcm": 26,
+      "green_led_bcm": 19
     }
   },
   "dht22_bcm": 4,
   "fan_bcm": 27,
   "temperature_fan_on_c": 30,
-  "temperature_fan_off_c": 28
+  "temperature_fan_off_c": 28,
+  "humidity_fan_on_percent": 70,
+  "humidity_fan_off_percent": 65,
+  "warning_temperature_c": 30,
+  "warning_humidity_percent": 70,
+  "fan_pwm_enabled": false,
+  "fan_pwm_hz": 100,
+  "fan_duty_cycle": 1.0
 }

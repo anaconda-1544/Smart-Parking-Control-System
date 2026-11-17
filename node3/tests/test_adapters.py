@@ -25,6 +25,9 @@ class FakePin:
     def off(self):
         self.value = False
 
+    def blink(self, **kwargs):
+        self.value = True
+
     def close(self):
         self.closed = True
 
@@ -55,6 +58,7 @@ class GPIOAdapterTests(unittest.TestCase):
         gpiozero.DistanceSensor = FakeDistance
         gpiozero.LED = FakePin
         gpiozero.OutputDevice = FakePin
+        gpiozero.PWMOutputDevice = FakePin
         board = types.ModuleType("board")
         board.D4 = "BCM4"
         dht = types.ModuleType("adafruit_dht")
@@ -144,15 +148,15 @@ class MQTTAdapterTests(unittest.TestCase):
                 transport.client, None, None,
                 types.SimpleNamespace(is_failure=False), None)
             self.assertEqual(transport.client.subscriptions,
-                             [("parking/node3/command", 1)])
-            transport.publish({"spots": {}}, [{"spot_id": "A1", "occupied": True}])
+                             [("parking/env/control", 1), ("parking/slot/guide", 1)])
+            transport.publish({"spots": {"A1": {"occupied": True, "distance_cm": 10, "sensor_ok": True}}, "temperature_c": 31, "humidity_percent": 55, "fan_on": True}, [])
             topics = [m[0] for m in transport.client.messages]
-            self.assertIn("parking/node3/telemetry", topics)
-            self.assertIn("parking/node3/event", topics)
+            self.assertIn("parking/slot/status", topics)
+            self.assertIn("parking/env/warning", topics)
             msg = types.SimpleNamespace(
-                topic="parking/node3/command", payload=b'{"fan":true}')
+                topic="parking/env/control", payload=b'{"fan_cmd":"ON","mode":"MANUAL"}')
             transport._on_message(transport.client, None, msg)
-            self.assertEqual(received, [{"fan": True}])
+            self.assertEqual(received, [{"fan_cmd": "ON", "mode": "MANUAL"}])
             msg.payload = b"{not-json}"
             transport._on_message(transport.client, None, msg)
             self.assertEqual(len(received), 1)
