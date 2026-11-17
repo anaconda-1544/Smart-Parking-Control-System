@@ -52,27 +52,27 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(valid_result({"request_id": "wrong", "status": "paid"}, rid))
 
     def test_fee_boundaries(self):
-        self.assertEqual(parking_fee(0, 30, 1000, 10, 500), 0)
-        self.assertEqual(parking_fee(10, 30, 1000, 10, 500), 1000)
-        self.assertEqual(parking_fee(30, 30, 1000, 10, 500), 1000)
-        self.assertEqual(parking_fee(31, 30, 1000, 10, 500), 1500)
-        self.assertEqual(parking_fee(95, 30, 1000, 10, 500), 4500)
+        self.assertEqual(parking_fee(0), 1100)
+        self.assertEqual(parking_fee(10), 2000)
+        self.assertEqual(parking_fee(30), 4000)
+        self.assertEqual(parking_fee(31), 4100)
+        self.assertEqual(parking_fee(95), 10500)
         with self.assertRaises(ValueError):
-            parking_fee(-1, 30, 1000, 10, 500)
+            parking_fee(-1)
 
     def test_offline_quote_and_payment(self):
         cfg = load_config()
         backend = OfflineBackend(cfg)
         req = new_request("node4", "1234")
         quote = backend.quote(req)
-        self.assertEqual(quote["fee"], 4500)
+        self.assertEqual(quote["fee"], 10500)
         self.assertEqual(quote["status"], "pending")
         bad = new_confirmation("node4", "1234", "wrong")
         self.assertEqual(backend.confirm(bad)["status"], "failed")
         result = backend.confirm(new_confirmation("node4", "1234", req["request_id"]))
         self.assertEqual(result["status"], "paid")
         self.assertEqual(backend.quote(new_request("node4", "1234"))["status"], "already_paid")
-        self.assertEqual(backend.quote(new_request("node4", "9999"))["status"], "not_found")
+        self.assertEqual(backend.quote(new_request("node4", "8888"))["status"], "not_found")
 
 
 class FakeKiosk:

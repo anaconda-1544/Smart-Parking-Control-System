@@ -49,6 +49,13 @@ def process_transaction(kiosk, backend, config: dict, plate: str) -> str:
         kiosk.show("INVALID REPLY", "CONTACT STAFF")
         return "invalid"
     state = response["status"]
+    if state == "ambiguous":
+        chooser = getattr(kiosk, "select_vehicle", None)
+        selected = chooser(response.get("candidates", [])) if chooser else None
+        if selected in response.get("candidates", []) and selected != plate:
+            return process_transaction(kiosk, backend, config, selected)
+        kiosk.show("MULTIPLE CARS", "USE WEB SCREEN")
+        return "ambiguous"
     if state == "not_found":
         kiosk.show("CAR NOT FOUND", "TRY AGAIN")
         return "not_found"
@@ -60,7 +67,11 @@ def process_transaction(kiosk, backend, config: dict, plate: str) -> str:
         return "error"
 
     fee = response["fee"]
+    if hasattr(kiosk, "show_quote"):
+        kiosk.show_quote(response)
     if not kiosk.confirm(fee):
+        if hasattr(backend, "cancel_request"):
+            backend.cancel_request(request["request_id"])
         kiosk.show("CANCELLED", "NOT PAID")
         return "cancelled"
     kiosk.show("PROCESSING", "PLEASE WAIT")
@@ -81,8 +92,14 @@ def process_transaction(kiosk, backend, config: dict, plate: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import sys
+    if hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Smart Parking - Node 4")
     parser.add_argument("--config", help="JSON configuration path")
+    parser.add_argument("--web", action="store_true", help="Browser kiosk (no keypad required)")
+    parser.add_argument("--host", default="127.0.0.1", help="Web bind address")
+    parser.add_argument("--port", type=int, default=8084, help="Web port")
     parser.add_argument("--simulate", action="store_true",
                         help="Use console input/LCD simulation; connect to MQTT if online")
     parser.add_argument("--dry-run", action="store_true",
@@ -103,6 +120,14 @@ def main(argv: list[str] | None = None) -> int:
     kiosk = None
     backend = None
     try:
+        if args.web:
+            from web_app import create_app
+            backend = OfflineBackend(config) if offline else MQTTBackend(config)
+            if isinstance(backend, MQTTBackend):
+                backend.start()
+            create_app(config, backend, offline=offline).run(
+                host=args.host, port=args.port, debug=False, use_reloader=False)
+            return 0
         if args.demo:
             kiosk = DemoKiosk(config, plate="1234", confirm=True)
         elif simulation:
@@ -140,10 +165,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("[node4] Stopped", flush=True)
     finally:
-        if backend is not None and isinstance(backend, MQTTBackend):
-            backend.stop()
-        if kiosk is not None:
-            kiosk.close()
+        try:
+            if backend is not None and isinstance(backend, MQTTBackend):
+                backend.stop()
+        finally:
+            if kiosk is not None:
+                kiosk.close()
     return 0
 
 

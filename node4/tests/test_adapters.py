@@ -43,11 +43,11 @@ class FakeCol:
         self.closed = False
 
     @property
-    def value(self):
+    def is_active(self):
         for idx, row in enumerate(FakeRow.all_rows):
             if not row.high and idx == FakeCol.pressed_row_index and self.bcm == FakeCol.pressed_bcm:
-                return 0
-        return 1
+                return True
+        return False
 
     def close(self):
         self.closed = True
@@ -115,82 +115,97 @@ class KioskAdapterTests(unittest.TestCase):
 
 class FakePublishResult:
     rc = 0
+    def wait_for_publish(self, timeout=None): pass
+    def is_published(self): return True
 
 
 class FakeClient:
     def __init__(self, api, client_id):
-        self.messages = []
-        self.subscriptions = []
-        self.running = False
-
-    def username_pw_set(self, user, password):
-        pass
-
-    def connect_async(self, host, port, keepalive):
-        self.host = host
-        self.port = port
-
-    def loop_start(self):
-        self.running = True
-
+        self.messages, self.subscriptions = [], []
+        self.running, self.paid, self.accept_payment = False, False, True
+    def username_pw_set(self, user, password): pass
+    def connect_async(self, host, port, keepalive): pass
+    def loop_start(self): self.running = True
     def subscribe(self, topic, qos):
         self.subscriptions.append((topic, qos))
-
-    def publish(self, topic, data, qos):
-        self.messages.append((topic, json.loads(data), qos))
+        return 0, 7
+    def publish(self, topic, data, qos, retain=False):
+        data = json.loads(data)
+        self.messages.append((topic, data, qos))
+        if topic.endswith('/done') and self.accept_payment:
+            self.paid = True
+        if topic.endswith('/query'):
+            response = {'car_num': data['car_num'], 'found': True, 'paid': self.paid,
+                        'fee': 1100, 'entry_time': '10:00', 'duration_min': 1}
+            self.on_message(self, None, types.SimpleNamespace(
+                topic='parking/pay/response', payload=json.dumps(response).encode(), retain=False))
         return FakePublishResult()
-
-    def disconnect(self):
-        self.running = False
-
-    def loop_stop(self):
-        self.running = False
+    def disconnect(self): self.running = False
+    def loop_stop(self): self.running = False
 
 
 class MQTTAdapterTests(unittest.TestCase):
-    def test_publish_and_correlated_reply(self):
+    def setUp(self):
         cfg = load_config()
-        cfg["request_timeout_seconds"] = 0.1
-        fake_module = types.ModuleType("paho.mqtt.client")
-        fake_module.Client = FakeClient
-        fake_module.CallbackAPIVersion = types.SimpleNamespace(VERSION2=2)
-        fake_module.MQTT_ERR_SUCCESS = 0
-        mqtt_parent = types.ModuleType("paho.mqtt")
-        mqtt_parent.client = fake_module
-        paho = types.ModuleType("paho")
-        paho.mqtt = mqtt_parent
-        with patch.dict(sys.modules, {
-            "paho": paho, "paho.mqtt": mqtt_parent,
-            "paho.mqtt.client": fake_module
-        }):
-            backend = MQTTBackend(cfg)
-            backend.start()
-            self.assertTrue(backend._client.running)
-            backend._on_connect(
-                backend._client, None, None, types.SimpleNamespace(is_failure=False), None)
-            self.assertIn(("parking/node4/payment/response", 1), backend._client.subscriptions)
-            self.assertIn(("parking/node4/payment/result", 1), backend._client.subscriptions)
+        cfg['request_timeout_seconds'] = .05
+        cfg['connection_timeout_seconds'] = .05
+        self.cfg = cfg
+        module = types.ModuleType('paho.mqtt.client')
+        module.Client = FakeClient
+        module.CallbackAPIVersion = types.SimpleNamespace(VERSION2=2)
+        module.MQTT_ERR_SUCCESS = 0
+        parent = types.ModuleType('paho.mqtt'); parent.client = module
+        paho = types.ModuleType('paho'); paho.mqtt = parent
+        self.patcher = patch.dict(sys.modules, {'paho': paho, 'paho.mqtt': parent, 'paho.mqtt.client': module})
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+        self.backend = MQTTBackend(cfg)
+        self.backend.start()
+        self.addCleanup(self.backend.stop)
+        self.backend._on_connect(self.backend._client, None, None, types.SimpleNamespace(is_failure=False), None)
+        self.assertFalse(self.backend._online.is_set())
+        self.backend._on_subscribe(self.backend._client, None, 7, [types.SimpleNamespace(is_failure=False)], None)
 
-            def send_response(topic, rid, status, fee=None):
-                message = {"request_id": rid, "status": status}
-                if fee is not None:
-                    message["fee"] = fee
-                backend._on_message(
-                    backend._client, None,
-                    types.SimpleNamespace(topic=f"parking/node4/payment/{topic}",
-                                          payload=json.dumps(message).encode()))
+    def test_query_done_and_requery_use_team_topics(self):
+        req = {'request_id': 'abc', 'plate': '12가3456'}
+        self.assertEqual(self.backend.quote(req)['fee'], 1100)
+        self.assertEqual(self.backend.confirm(req)['status'], 'paid')
+        messages = self.backend._client.messages
+        self.assertEqual([m[0] for m in messages], ['parking/pay/query', 'parking/pay/done', 'parking/pay/query'])
+        self.assertEqual(messages[0][1], {'car_num': '12가3456'})
+        self.assertEqual(messages[1][1]['paid_fee'], 1100)
+        self.assertNotIn('request_id', messages[1][1])
 
-            send_response("response", "wrong", "pending", 1)
-            send_response("response", "a1", "pending", 3000)
-            self.assertEqual(backend.quote({"request_id": "a1", "plate": "1234"})["fee"], 3000)
-            self.assertEqual(backend._client.messages[-1][0], "parking/node4/payment/request")
-            send_response("result", "a1", "paid")
-            self.assertEqual(backend.confirm({"request_id": "a1"})["status"], "paid")
-            self.assertEqual(backend._client.messages[-1][0], "parking/node4/payment/confirm")
-            self.assertIsNone(backend.quote({"request_id": "other", "plate": "1234"}))
-            backend.stop()
-            self.assertFalse(backend._client.running)
+    def test_puback_is_not_payment_success(self):
+        req = {'request_id': 'abc', 'plate': '12가3456'}
+        self.backend.quote(req)
+        self.backend._client.accept_payment = False
+        self.assertIsNone(self.backend.confirm(req))
+
+    def test_confirm_without_quote_is_rejected(self):
+        self.assertEqual(self.backend.confirm({'request_id': 'bad', 'plate': '12가3456'})['status'], 'failed')
+        self.assertEqual(self.backend._client.messages, [])
+
+    def test_ignore_retained_foreign_and_malformed_replies(self):
+        self.backend._pending_car = '12가3456'
+        for payload, retained in [(b'[]', False), (b'bad', False),
+            (json.dumps({'car_num':'other','found':True,'paid':True,'fee':1100,'entry_time':'x','duration_min':1}).encode(),False),
+            (json.dumps({'car_num':'12가3456','found':True,'paid':True,'fee':1100,'entry_time':'x','duration_min':1}).encode(),True)]:
+            self.backend._on_message(None, None, types.SimpleNamespace(topic='parking/pay/response', payload=payload, retain=retained))
+        self.assertIsNone(self.backend._reply)
+
+    def test_suffix_collision_never_pays_arbitrary_car(self):
+        self.backend._sessions = lambda: [{'car_num':'12가3456','state':'PARKED'}, {'car_num':'34나3456','state':'PARKED'}]
+        reply = self.backend.quote({'request_id':'abc','plate':'3456'})
+        self.assertEqual(reply['status'], 'ambiguous')
+        self.assertEqual(len(reply['candidates']), 2)
+        self.assertEqual(self.backend._client.messages, [])
+
+    def test_unique_suffix_is_resolved(self):
+        self.backend._sessions = lambda: [{'car_num':'12가3456','state':'PARKED'}]
+        reply = self.backend.quote({'request_id':'abc','plate':'3456'})
+        self.assertEqual(reply['car_num'], '12가3456')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

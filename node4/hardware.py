@@ -34,6 +34,18 @@ class ConsoleKiosk:
     def confirm(self, fee: int) -> bool:
         return input(f"{fee:,}원 정산 시뮬레이션을 확인할까요? (y/N): ").strip().lower() == "y"
 
+    def show_quote(self, quote):
+        print(f"Vehicle: {quote.get('car_num', '')} / Entry: {quote.get('entry_time', '')} / "
+              f"Duration: {quote.get('duration_min', '')} min", flush=True)
+
+    def select_vehicle(self, candidates):
+        for i, car in enumerate(candidates, 1):
+            print(f"{i}: {car}")
+        value = input("차량 선택 번호 (Enter: 취소): ").strip()
+        if value.isdigit() and 1 <= int(value) <= len(candidates):
+            return candidates[int(value) - 1]
+        return None
+
     def pause(self):
         pass
 
@@ -65,8 +77,15 @@ class MatrixKeypad:
                  poll_ms: int = 15):
         from gpiozero import DigitalInputDevice, OutputDevice
 
-        self.rows = [OutputDevice(pin, active_high=True, initial_value=True) for pin in rows]
-        self.cols = [DigitalInputDevice(pin, pull_up=True) for pin in cols]
+        self.rows, self.cols = [], []
+        try:
+            for pin in rows:
+                self.rows.append(OutputDevice(pin, active_high=True, initial_value=True))
+            for pin in cols:
+                self.cols.append(DigitalInputDevice(pin, pull_up=True))
+        except Exception:
+            self.close()
+            raise
         self.debounce_s = debounce_ms / 1000
         self.poll_s = poll_ms / 1000
 
@@ -77,7 +96,7 @@ class MatrixKeypad:
             try:
                 time.sleep(0.001)
                 for col_index, col in enumerate(self.cols):
-                    if not col.value:
+                    if col.is_active:  # pull_up=True: active means physical LOW
                         pressed.append(KEYS[row_index][col_index])
             finally:
                 row.on()
@@ -159,6 +178,16 @@ class RaspberryPiKiosk:
                 return True
             if key in ("B", "D", "*"):
                 return False
+
+    def show_quote(self, quote):
+        self.show("ENTRY / MINUTES", f"{quote.get('entry_time', '-')} / {quote.get('duration_min', 0)}")
+        self.pause()
+
+    def select_vehicle(self, candidates):
+        # Character LCD cannot distinguish Hangul plates reliably; use browser selection.
+        self.show("MULTIPLE CARS", "USE WEB SCREEN")
+        self.pause()
+        return None
 
     def pause(self):
         time.sleep(self.cfg["display_hold_seconds"])
