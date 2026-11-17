@@ -1,0 +1,4 @@
+-r node1/requirements.txt
+-r node4/requirements.txt
+gpiozero==2.0.1.post3
+amqtt==0.12.2

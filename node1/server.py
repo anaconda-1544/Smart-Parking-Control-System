@@ -1,4 +1,7 @@
 import json
+import os
+import math
+import re
 import threading
 import time
 from datetime import datetime
@@ -17,6 +20,8 @@ BTN_EMERGENCY = 23 # 비상 개방 스위치 (Pull-up)
 
 GPIO_AVAILABLE = False
 try:
+    if os.environ.get("PARKING_DISABLE_GPIO") == "1":
+        raise RuntimeError("GPIO disabled for software tests")
     import RPi.GPIO as GPIO
     GPIO.setmode(GPIO.BCM)
     GPIO.setwarnings(False)
@@ -68,6 +73,8 @@ def trigger_hw_feedback(led_pin, duration=1.0, beep=False):
 
 def on_connect(client, userdata, flags, rc, properties=None):
     print("[MQTT] 브로커 연결 성공. 토픽 구독 시작...")
+    if rc != 0:
+        return
     # 구독 토픽 등록
     client.subscribe("parking/gate/entry")
     client.subscribe("parking/gate/exit")
@@ -76,135 +83,79 @@ def on_connect(client, userdata, flags, rc, properties=None):
     client.subscribe("parking/pay/query")
     client.subscribe("parking/pay/done")
 
+def _publish(client, topic, payload):
+    return client.publish(topic, json.dumps(payload, ensure_ascii=False), qos=1, retain=False)
+
+
 def on_message(client, userdata, msg):
-    topic = msg.topic
+    if getattr(msg, "retain", False):
+        return  # Old gate/payment commands must not be replayed on reconnect.
     try:
         payload = json.loads(msg.payload.decode("utf-8"))
-    except Exception:
-        print(f"[MQTT] 잘못된 JSON 수신: {topic}")
+    except (ValueError, UnicodeDecodeError):
         return
+    if not isinstance(payload, dict):
+        return
+    topic = msg.topic
+    car = payload.get("car_num", "")
+    if topic in ("parking/gate/entry", "parking/gate/exit", "parking/pay/query", "parking/pay/done"):
+        if not isinstance(car, str) or not re.fullmatch(r"[0-9가-힣]{4,12}", car.strip()):
+            return
+        car = car.strip()
 
-    print(f"[MQTT 수신] {topic}: {payload}")
-
-    # ----------------------------------------------------
-    # 토픽 1: parking/gate/entry (Node 2 -> Node 1) 입차 요청
-    # ----------------------------------------------------
     if topic == "parking/gate/entry":
-        car_num = payload.get("car_num", "").strip()
-        available_slot = db.get_available_slot()
+        with db.lock:
+            duplicate = db.get_active_session(car) is not None
+            session = None if duplicate else db.create_session(car)
+        if session is None:
+            _publish(client, "parking/gate/control", {"cmd": "DENY", "reason": "DUPLICATE" if duplicate else "FULL"})
+            trigger_hw_feedback(LED_RED, 1, beep=True)
+            return
+        _publish(client, "parking/gate/control", {"cmd": "OPEN", "reason": "ENTRY_OK"})
+        _publish(client, "parking/slot/guide", {"slot_id": session["slot_id"], "guide_on": True, "car_num": car})
+        trigger_hw_feedback(LED_GREEN, 1)
 
-        if available_slot:
-            # 빈자리 있음 -> 입차 승인
-            db.create_session(car_num, available_slot)
-            resp = {"cmd": "OPEN", "reason": "ENTRY_OK"}
-            client.publish("parking/gate/control", json.dumps(resp))
-            
-            # Node 3에 자리 유도 명령 전송 (토픽 4)
-            db.set_guide_flag(available_slot, True)
-            guide_msg = {"slot_id": available_slot, "guide_on": True, "car_num": car_num}
-            client.publish("parking/slot/guide", json.dumps(guide_msg))
-
-            trigger_hw_feedback(LED_GREEN, 1.5)
-            print(f"[*] 입차 승인: {car_num} -> {available_slot}")
-        else:
-            # 만차 거부 (토픽 3 & 규격 6.2)
-            resp = {"cmd": "DENY", "reason": "FULL"}
-            client.publish("parking/gate/control", json.dumps(resp))
-            trigger_hw_feedback(LED_RED, 2.0, beep=True)
-            print(f"[!] 만차로 입차 거부: {car_num}")
-
-    # ----------------------------------------------------
-    # 토픽 2: parking/gate/exit (Node 2 -> Node 1) 출차 요청
-    # ----------------------------------------------------
     elif topic == "parking/gate/exit":
-        car_num = payload.get("car_num", "").strip()
-        session = db.get_active_session(car_num)
+        approved = db.close_session(car)
+        _publish(client, "parking/gate/control", {"cmd": "OPEN" if approved else "DENY",
+                                                   "reason": "EXIT_OK" if approved else "UNPAID"})
+        trigger_hw_feedback(LED_GREEN if approved else LED_RED, 1, beep=not approved)
 
-        if session and session.get("paid", False):
-            # 정산 완료 차량 -> 출차 승인
-            db.close_session(car_num)
-            resp = {"cmd": "OPEN", "reason": "EXIT_OK"}
-            client.publish("parking/gate/control", json.dumps(resp))
-            trigger_hw_feedback(LED_GREEN, 1.5)
-            print(f"[*] 출차 승인: {car_num}")
-        else:
-            # 미정산 차량 출차 거부 (규격 6.2)
-            resp = {"cmd": "DENY", "reason": "UNPAID"}
-            client.publish("parking/gate/control", json.dumps(resp))
-            trigger_hw_feedback(LED_RED, 2.0, beep=True)
-            print(f"[!] 미정산 출차 거부: {car_num}")
-
-    # ----------------------------------------------------
-    # 토픽 5: parking/slot/status (Node 3 -> Node 1) 주차면 점유
-    # ----------------------------------------------------
     elif topic == "parking/slot/status":
-        slot_id = payload.get("slot_id", "A1")
-        status = payload.get("status", "EMPTY")
-        distance_cm = payload.get("distance_cm", 0.0)
+        sid, status = payload.get("slot_id"), payload.get("status")
+        if isinstance(sid, str) and isinstance(status, str):
+            db.update_slot_status(sid, status, payload.get("distance_cm"))
 
-        car_num = ""
-        if status == "OCCUPIED":
-            # 가장 최근 입차한 세션 차량 번호 매핑
-            active_s = db.sessions.search(lambda s: s.get("slot_id") == slot_id and s.get("state") == "PARKED")
-            if active_s:
-                car_num = active_s[-1].get("car_num", "")
-            # 주차 완료되었으므로 유도 플래그 끄기
-            db.set_guide_flag(slot_id, False)
-
-        db.update_slot_status(slot_id, status, distance_cm, car_num)
-        print(f"[*] 주차면 상태 갱신: {slot_id} = {status} ({distance_cm}cm)")
-
-    # ----------------------------------------------------
-    # 토픽 6: parking/env/warning (Node 3 -> Node 1) 환경 보고
-    # ----------------------------------------------------
     elif topic == "parking/env/warning":
-        env_state["temp"] = payload.get("temp", 24.0)
-        env_state["humi"] = payload.get("humi", 50.0)
-        env_state["is_warning"] = payload.get("is_warning", False)
-        env_state["fan_on"] = payload.get("fan_on", False)
-
+        temp, humi = payload.get("temp"), payload.get("humi")
+        numeric = lambda x: type(x) in (int, float) and math.isfinite(x)
+        if temp is not None and (not numeric(temp) or not -40 <= temp <= 80):
+            return
+        if humi is not None and (not numeric(humi) or not 0 <= humi <= 100):
+            return
+        if type(payload.get("fan_on")) is not bool or type(payload.get("is_warning")) is not bool:
+            return
+        env_state.update(temp=temp, humi=humi, is_warning=payload["is_warning"],
+                         fan_on=payload["fan_on"], sensor_ok=temp is not None and humi is not None)
         if env_state["is_warning"]:
-            trigger_hw_feedback(LED_RED, 0.5, beep=True)
+            trigger_hw_feedback(LED_RED, .5, beep=True)
 
-    # ----------------------------------------------------
-    # 토픽 8: parking/pay/query (Node 4 -> Node 1) 요금 조회
-    # ----------------------------------------------------
     elif topic == "parking/pay/query":
-        car_num = payload.get("car_num", "").strip()
-        session = db.get_active_session(car_num)
+        with db.lock:
+            session = db.get_active_session(car)
+            if session:
+                minutes, fee, entry = db.prepare_payment_quote(session)
+                resp = {"car_num": car, "found": True, "entry_time": entry,
+                        "duration_min": minutes, "fee": fee, "paid": session["paid"],
+                        "session_id": session["session_id"]}
+            else:
+                resp = {"car_num": car, "found": False, "entry_time": "-",
+                        "duration_min": 0, "fee": 0, "paid": False}
+        _publish(client, "parking/pay/response", resp)
 
-        if session:
-            dur_min, fee, k_time = db.calculate_fee_info(session["entry_time"])
-            resp = {
-                "car_num": car_num,
-                "found": True,
-                "entry_time": k_time,
-                "duration_min": dur_min,
-                "fee": fee,
-                "paid": session.get("paid", False)
-            }
-        else:
-            # 규격 6.1: 미검색 Null Object 응답
-            resp = {
-                "car_num": car_num,
-                "found": False,
-                "entry_time": "-",
-                "duration_min": 0,
-                "fee": 0,
-                "paid": False
-            }
-        client.publish("parking/pay/response", json.dumps(resp))
-        print(f"[*] 키오스크 응답 발행: {resp}")
-
-    # ----------------------------------------------------
-    # 토픽 10: parking/pay/done (Node 4 -> Node 1) 결제 완료
-    # ----------------------------------------------------
     elif topic == "parking/pay/done":
-        car_num = payload.get("car_num", "").strip()
-        paid_fee = payload.get("paid_fee", 0)
-        db.process_payment(car_num, paid_fee)
-        trigger_hw_feedback(LED_BLUE, 1.0)
-        print(f"[*] 사전 정산 완료: {car_num} ({paid_fee}원)")
+        if db.process_payment(car, payload.get("paid_fee"), payload.get("session_id")):
+            trigger_hw_feedback(LED_BLUE, 1)
 
 mqtt_client.on_connect = on_connect
 mqtt_client.on_message = on_message
@@ -270,6 +221,13 @@ HTML_DASHBOARD = """
         <div class="sync-badge">실시간 동기화: <span id="last-sync">-</span></div>
     </div>
 
+    <div class="card">
+        <b>입차 가능: <span id="entry-available">{{ capacity.entry_available }}</span> / {{ capacity.total }}</b>
+        <span> | 입차 세션: <span id="active-vehicles">{{ capacity.active_vehicles }}</span></span>
+        <span> | 센서상 빈자리: <span id="physical-empty">{{ capacity.physical_empty }}</span></span>
+        <span> | 확인 불가: <span id="unknown-slots">{{ capacity.unknown }}</span></span>
+        <p>입차 승인 시 공간을 예약합니다. 센서 점유 보고는 잔여석을 다시 차감하지 않습니다.</p>
+    </div>
     <div class="grid">
         <div class="col card">
             <h3>지하 1층 환경 모니터링 (Node 3)</h3>
@@ -277,6 +235,7 @@ HTML_DASHBOARD = """
             <p>경보 상태: <span id="env-warn" class="{{ 'warning' if env.is_warning else '' }}">{{ '경보 발령 (임계치 초과)' if env.is_warning else '정상' }}</span></p>
             <p>환기팬 상태: <b id="env-fan">{{ 'ON' if env.fan_on else 'OFF' }}</b> (모드: <span id="env-mode">{{ env.mode }}</span>)</p>
             <button type="button" class="btn btn-fan" onclick="toggleFan()">환기팬 원격 강제 제어</button>
+            <button type="button" class="btn btn-fan" onclick="autoFan()">자동 제어 복귀</button>
         </div>
 
         <div class="col card">
@@ -303,7 +262,7 @@ HTML_DASHBOARD = """
                 {% for s in slots %}
                 <tr>
                     <td><b>{{ s.slot_id }}</b></td>
-                    <td><span class="badge {{ 'occupied' if s.status == 'OCCUPIED' else 'empty' }}">{{ s.status }}</span></td>
+                    <td><span class="badge {{ 'occupied' if s.status == 'OCCUPIED' else ('empty' if s.status == 'EMPTY' else 'warning') }}">{{ s.status }}</span></td>
                     <td>{{ s.car_num if s.car_num else '-' }}</td>
                     <td>{{ s.distance_cm }} cm</td>
                     <td><span class="badge {{ 'guide' if s.guide_on else '' }}">{{ 'ON' if s.guide_on else 'OFF' }}</span></td>
@@ -362,6 +321,11 @@ HTML_DASHBOARD = """
             fetchStatus();
         }
 
+        async function autoFan() {
+            await fetch('/api/fan_toggle', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({mode: 'AUTO'})});
+            fetchStatus();
+        }
+
         function connectCam() {
             const ip = document.getElementById('node2-ip').value.trim();
             if (!ip) return;
@@ -381,6 +345,10 @@ HTML_DASHBOARD = """
             try {
                 const res = await fetch('/api/status');
                 const data = await res.json();
+                document.getElementById('entry-available').textContent = data.capacity.entry_available;
+                document.getElementById('active-vehicles').textContent = data.capacity.active_vehicles;
+                document.getElementById('physical-empty').textContent = data.capacity.physical_empty;
+                document.getElementById('unknown-slots').textContent = data.capacity.unknown;
 
                 document.getElementById('env-temp').textContent = data.env.temp;
                 document.getElementById('env-humi').textContent = data.env.humi;
@@ -394,7 +362,7 @@ HTML_DASHBOARD = """
                 slotsBody.innerHTML = data.slots.map(s => `
                     <tr>
                         <td><b>${s.slot_id}</b></td>
-                        <td><span class="badge ${s.status === 'OCCUPIED' ? 'occupied' : 'empty'}">${s.status}</span></td>
+                        <td><span class="badge ${s.status === 'OCCUPIED' ? 'occupied' : (s.status === 'EMPTY' ? 'empty' : 'warning')}">${s.status}</span></td>
                         <td>${s.car_num || '-'}</td>
                         <td>${s.distance_cm} cm</td>
                         <td><span class="badge ${s.guide_on ? 'guide' : ''}">${s.guide_on ? 'ON' : 'OFF'}</span></td>
@@ -439,17 +407,15 @@ HTML_DASHBOARD = """
 
 @app.route("/")
 def dashboard():
-    slots = db.slots.all()
-    sessions = db.sessions.all()
-    return render_template_string(HTML_DASHBOARD, slots=slots, sessions=sessions, env=env_state)
+    snapshot = db.snapshot()
+    return render_template_string(HTML_DASHBOARD, slots=snapshot["slots"],
+                                  sessions=snapshot["sessions"], capacity=snapshot["capacity"], env=env_state)
 
 @app.route("/api/status")
 def api_status():
-    return jsonify({
-        "slots": db.slots.all(),
-        "sessions": db.sessions.all(),
-        "env": env_state
-    })
+    snapshot = db.snapshot()
+    snapshot["env"] = dict(env_state)
+    return jsonify(snapshot)
 
 @app.route("/api/emergency_open", methods=["POST"])
 def api_emergency_open():
@@ -460,16 +426,25 @@ def api_emergency_open():
 
 @app.route("/api/fan_toggle", methods=["POST"])
 def api_fan_toggle():
-    new_cmd = "OFF" if env_state["fan_on"] else "ON"
-    ctrl_msg = {"fan_cmd": new_cmd, "mode": "MANUAL"}
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict) or body.get("mode", "MANUAL") not in ("MANUAL", "AUTO"):
+        return jsonify({"ok": False, "message": "Invalid mode"}), 400
+    automatic = body.get("mode") == "AUTO"
+    new_cmd = "AUTO" if automatic else ("OFF" if env_state["fan_on"] else "ON")
+    ctrl_msg = {"fan_cmd": new_cmd, "mode": "AUTO" if automatic else "MANUAL"}
     mqtt_client.publish("parking/env/control", json.dumps(ctrl_msg))
-    env_state["fan_on"] = (new_cmd == "ON")
-    env_state["mode"] = "MANUAL"
+    env_state["mode"] = ctrl_msg["mode"]
+    # Actual fan state is updated by Node 3 telemetry, not by sending a command.
     return jsonify({"ok": True, "fan_on": env_state["fan_on"], "message": f"환기팬 {new_cmd} 명령 전송 완료"})
 
 if __name__ == "__main__":
     # MQTT 브로커 연결 시작
-    mqtt_client.connect("localhost", 1883, 60)
+    mqtt_client.connect(os.environ.get("MQTT_HOST", "localhost"), int(os.environ.get("MQTT_PORT", "1883")), 60)
     mqtt_client.loop_start()
     print("=== [Node 1 메인 관제 서버 가동 (포트 8080)] ===")
-    app.run(host="0.0.0.0", port=8080, debug=False)
+    try:
+        app.run(host=os.environ.get("WEB_HOST", "0.0.0.0"), port=int(os.environ.get("WEB_PORT", "8080")), debug=False)
+    finally:
+        mqtt_client.disconnect()
+        mqtt_client.loop_stop()
+        db.close()

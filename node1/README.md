@@ -1,17 +1,33 @@
-# SmartParking - Node 1 (관제 서버 · MQTT 브로커)
+# Node 1 — 중앙 관제 서버
 
-중앙대학교 IoT 전공 텀프로젝트 4-Node 분산 스마트 주차 관제 시스템의 Node 1(메인 관제 서버) 저장소입니다.
+기존 Flask 관제와 TinyDB 구조를 유지하면서 입차 예약, 물리 점유, 정산 상태를 분리했습니다.
+MQTT 브로커는 별도로 실행하며 웹 기본 포트는 8080입니다.
 
-## 주요 구성 파일
-- server.py: Flask 웹 대시보드(포트 8080), MQTT 송수신 핸들러, 관제실 GPIO 제어 (rpi-lgpio 미설치/PC 환경에서는 자동으로 Mock 모드로 동작)
-- db_manager.py: TinyDB(parking_db.json) 기반 A1~A3 주차면 및 차량 세션 관리
-- mock_client.py: Node 2/3/4 없이 단독 시나리오 검증용 MQTT 시뮬레이터
+```bash
+python -m pip install -r node1/requirements.txt
+python node1/server.py
+```
 
-## 팀원 로컬 테스트 실행 방법
-1. Mosquitto MQTT 브로커 실행 (기본 포트 1883)
-2. 가상환경 생성 및 패키지 설치:
-   python3 -m venv venv && source venv/bin/activate && pip install flask paho-mqtt tinydb
-   (라즈베리파이 실물 GPIO 연동 시 rpi-lgpio 추가 설치)
-3. 서버 실행: python3 server.py
-4. 대시보드 접속: http://localhost:8080 (1.5초마다 자동 갱신)
-5. 단독 시뮬레이션: 별도 터미널에서 python3 mock_client.py 실행
+Pi 실물 GPIO는 `node1/requirements-pi.txt`를 설치합니다. PC에서는 GPIO 없는 모드로 실행됩니다.
+환경변수: `MQTT_HOST`(localhost), `MQTT_PORT`(1883), `WEB_HOST`(0.0.0.0), `WEB_PORT`(8080),
+`PARKING_DB_PATH`(~/smart_parking/parking_db.json), `PARKING_SLOT_IDS`(A1,A2,A3),
+`PARKING_SENSOR_TIMEOUT`(15초), `PARKING_DISABLE_GPIO=1`(강제 소프트웨어 시험).
+DB 상위 폴더는 자동 생성합니다. 한 DB 파일을 여러 서버 프로세스에서 동시에 사용하지 마세요.
+
+입차 승인 때 공간을 예약합니다. 센서가 아직 EMPTY여도 활성 세션이 있으면 다른 차량에 배정하지 않습니다.
+센서 보고가 없거나 오래된 공간은 UNKNOWN입니다. 첫 센서 보고 전 입차는 허용하지 않습니다.
+출차 후에도 센서가 OCCUPIED면 공간을 새로 배정하지 않습니다.
+관제의 ‘입차 가능’과 ‘센서상 빈자리’는 의도적으로 다른 값입니다.
+
+요금은 기존 산식인 기본 1,000원 + max(1, 경과 분 내림) × 100원입니다.
+정산은 최근 120초 내 조회 요금과 일치해야 반영하고 QoS1 중복 처리는 같은 결제로 처리합니다.
+`/api/status`는 기존 slots/sessions/env와 추가 capacity를 제공합니다.
+환기팬 제어는 `/api/fan_toggle`로 수동 토글, JSON `{"mode":"AUTO"}`로 자동 복귀합니다.
+
+```bash
+python -m unittest discover -s node1/tests -v
+python tools/test_integration.py
+```
+
+독립 시뮬레이터 `mock_client.py`는 실습용 빈 DB에서 사용하세요. 일반 운영 DB를 초기화하는 기능은 없습니다.
+이번 변경은 실물 LED/부저/스위치를 새로 측정한 것이 아닙니다.

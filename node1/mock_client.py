@@ -1,117 +1,155 @@
+"""Interactive Node 1 scenario client. Use only with an isolated demonstration DB.
+
+Publishes synthetic slot reports. It does not reset or delete any server data.
+For automatically isolated tests, run ../tools/test_integration.py instead.
+"""
+from __future__ import annotations
+import argparse
 import json
+import threading
 import time
 from datetime import datetime
 import paho.mqtt.client as mqtt
 
-try:
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-except Exception:
-    client = mqtt.Client()
 
-def on_message(c, userdata, msg):
-    print(f"\n   [서버 응답 수신] Topic: {msg.topic}\n   Payload: {msg.payload.decode('utf-8')}")
+class ScenarioClient:
+    def __init__(self, broker='localhost', port=1883, slots=('A1', 'A2', 'A3')):
+        self.slots = tuple(slots)
+        self.messages = []
+        self.condition = threading.Condition()
+        self.ready = threading.Event()
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id='parking-scenario-client')
+        self.client.on_connect = self.on_connect
+        self.client.on_subscribe = lambda *args: self.ready.set()
+        self.client.on_message = self.on_message
+        self.client.connect(broker, port, 60)
+        self.client.loop_start()
+        if not self.ready.wait(5):
+            self.close()
+            raise RuntimeError('MQTT subscription timed out')
 
-client.on_message = on_message
-client.connect("localhost", 1883, 60)
-client.subscribe("parking/gate/control")
-client.subscribe("parking/slot/guide")
-client.subscribe("parking/pay/response")
-client.subscribe("parking/env/control")
-client.loop_start()
+    def on_connect(self, client, userdata, flags, reason, properties):
+        if reason.is_failure:
+            return
+        client.subscribe([('parking/gate/control', 1), ('parking/slot/guide', 1),
+                          ('parking/pay/response', 1), ('parking/env/control', 1)])
 
-time.sleep(1)
+    def on_message(self, client, userdata, msg):
+        if msg.retain:
+            return
+        try:
+            data = json.loads(msg.payload.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            return
+        with self.condition:
+            self.messages.append((msg.topic, data))
+            self.condition.notify_all()
+        print(msg.topic, data, flush=True)
 
-def run_preset_1():
-    print("\n=======================================================")
-    print("▶ [프리셋 1] 정상 차량 시나리오 (차량번호: 12가3456)")
-    print("  입차 ➔ 자리안내 ➔ 주차 ➔ 정산 ➔ 출차 전 과정 시연")
-    print("=======================================================")
-    car = "12가3456"
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    def send(self, topic, payload):
+        with self.condition:
+            marker = len(self.messages)
+        info = self.client.publish(topic, json.dumps(payload, ensure_ascii=False), qos=1, retain=False)
+        info.wait_for_publish(timeout=5)
+        if not info.is_published():
+            raise RuntimeError('MQTT publish timed out')
+        return marker
 
-    # 1. 입차 요청 (Node 2)
-    print("\n[Step 1] Node 2: 입구 번호판 인식 ➔ 입차 승인 요청")
-    client.publish("parking/gate/entry", json.dumps({"car_num": car, "timestamp": now_str}))
-    time.sleep(2)
+    def wait(self, marker, topic, predicate=lambda data: True):
+        deadline = time.monotonic()+5
+        with self.condition:
+            while True:
+                for received_topic, data in self.messages[marker:]:
+                    if received_topic == topic and isinstance(data, dict) and predicate(data):
+                        return data
+                remaining = deadline-time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError('Server response timed out: '+topic)
+                self.condition.wait(remaining)
 
-    # 2. 초음파 센서 감지 (Node 3)
-    print("\n[Step 2] Node 3: 초음파 주차면 감지 ➔ OCCUPIED 보고")
-    client.publish("parking/slot/status", json.dumps({"slot_id": "A1", "status": "OCCUPIED", "distance_cm": 8.5}))
-    time.sleep(2)
+    def slot(self, slot_id, status):
+        self.send('parking/slot/status', {'slot_id': slot_id, 'status': status,
+                                          'distance_cm': 8.5 if status=='OCCUPIED' else 150.0})
 
-    # 3. 키오스크 요금 조회 (Node 4)
-    print("\n[Step 3] Node 4: 키오스크 차량번호 입력 ➔ 요금 조회 요청")
-    client.publish("parking/pay/query", json.dumps({"car_num": car}))
-    time.sleep(2)
+    def initialize_empty(self):
+        for slot_id in self.slots:
+            self.slot(slot_id, 'EMPTY')
 
-    # 4. 키오스크 정산 완료 (Node 4)
-    print("\n[Step 4] Node 4: 키오스크 결제 완료 통보")
-    client.publish("parking/pay/done", json.dumps({"car_num": car, "paid_fee": 3000, "timestamp": now_str}))
-    time.sleep(2)
+    def gate(self, car, entering=True):
+        marker = self.send('parking/gate/entry' if entering else 'parking/gate/exit',
+                           {'car_num': car, 'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
+        return marker, self.wait(marker, 'parking/gate/control')
 
-    # 5. 출구 도착 및 출차 요청 (Node 2)
-    print("\n[Step 5] Node 2: 출구 번호판 인식 ➔ 출차 승인 요청")
-    client.publish("parking/gate/exit", json.dumps({"car_num": car, "timestamp": now_str}))
-    time.sleep(2)
+    def query(self, car):
+        marker = self.send('parking/pay/query', {'car_num': car})
+        return self.wait(marker, 'parking/pay/response', lambda x:x.get('car_num')==car)
 
-    # 6. 차량 출차로 주차면 빈자리 복귀 (Node 3)
-    print("\n[Step 6] Node 3: 차량 출차 ➔ EMPTY 보고")
-    client.publish("parking/slot/status", json.dumps({"slot_id": "A1", "status": "EMPTY", "distance_cm": 150.0}))
-    time.sleep(1)
+    def run_normal(self):
+        car = '12가3456'
+        self.initialize_empty()
+        marker, reply = self.gate(car)
+        if reply != {'cmd':'OPEN','reason':'ENTRY_OK'}:
+            raise RuntimeError('Expected entry approval. Use an isolated empty demonstration DB.')
+        guide = self.wait(marker,'parking/slot/guide',lambda x:x.get('car_num')==car)
+        slot = guide['slot_id']
+        self.slot(slot,'OCCUPIED')
+        quote = self.query(car)
+        if not quote.get('found') or quote.get('paid'):
+            raise RuntimeError('Expected an unpaid vehicle quote')
+        payment = {'car_num':car,'paid_fee':quote['fee'],
+                   'timestamp':datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+        if quote.get('session_id') is not None:
+            payment['session_id']=quote['session_id']
+        self.send('parking/pay/done',payment)
+        if not self.query(car).get('paid'):
+            raise RuntimeError('Settlement was not confirmed by Node 1')
+        _, reply = self.gate(car,entering=False)
+        if reply != {'cmd':'OPEN','reason':'EXIT_OK'}:
+            raise RuntimeError('Expected paid exit approval')
+        self.slot(slot,'EMPTY')
+        print('PASS: 정상 입차 → 안내 → 주차 → 조회 → 정산 → 출차')
 
-def run_preset_2():
-    print("\n=======================================================")
-    print("▶ [프리셋 2] 미정산 차량 출차 거부 시나리오 (차량번호: 34나5678)")
-    print("  정산 절차 없이 출구 접근 시 차단기 폐쇄 유지 검증")
-    print("=======================================================")
-    car = "34나5678"
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    def run_unpaid(self):
+        self.initialize_empty()
+        _,reply=self.gate('34나5678')
+        if reply['cmd']!='OPEN':
+            raise RuntimeError('Unpaid scenario needs a fresh active session')
+        _,reply=self.gate('34나5678',entering=False)
+        if reply!={'cmd':'DENY','reason':'UNPAID'}:
+            raise RuntimeError('Expected unpaid exit denial')
+        print('PASS: 미정산 출차 거부. 이 차량은 DB에 활성 세션으로 남습니다.')
 
-    # 1. 입차 승인
-    client.publish("parking/gate/entry", json.dumps({"car_num": car, "timestamp": now_str}))
-    time.sleep(1.5)
+    def run_full(self):
+        for slot_id in self.slots:
+            self.slot(slot_id,'OCCUPIED')
+        _,reply=self.gate('56다7890')
+        if reply!={'cmd':'DENY','reason':'FULL'}:
+            raise RuntimeError('Expected full-lot entry denial')
+        print('PASS: 모든 구성 구역 점유 후 신규 입차 거부')
 
-    # 2. 정산 없이 곧바로 출차 시도 (Node 2)
-    print("\n[검증] 미정산 상태에서 출구 접근 ➔ 출차 요청")
-    client.publish("parking/gate/exit", json.dumps({"car_num": car, "timestamp": now_str}))
-    time.sleep(2)
+    def close(self):
+        self.client.disconnect()
+        self.client.loop_stop()
 
-def run_preset_3():
-    print("\n=======================================================")
-    print("▶ [프리셋 3] 만차 시 신규 차량 입차 거부 시나리오 (차량번호: 56다7890)")
-    print("  A1 주차면 점유(OCCUPIED) 상태에서 신규 차량 진입 시도 검증")
-    print("=======================================================")
-    car = "56다7890"
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    # A1 구역을 OCCUPIED 상태로 강제 전환
-    client.publish("parking/slot/status", json.dumps({"slot_id": "A1", "status": "OCCUPIED", "distance_cm": 5.0}))
-    time.sleep(1)
+def main():
+    parser=argparse.ArgumentParser(description='Isolated demonstration server scenarios')
+    parser.add_argument('--broker',default='localhost')
+    parser.add_argument('--port',type=int,default=1883)
+    parser.add_argument('--slots',default='A1,A2,A3')
+    parser.add_argument('--preset',choices=('1','2','3','4'))
+    args=parser.parse_args()
+    print('주의: 가상 주차면 정보를 발행합니다. 실습용 빈 DB와 브로커에서만 실행하세요.')
+    choice=args.preset or input('1 정상 / 2 미정산 / 3 만차 / 4 전체: ').strip()
+    if choice not in ('1','2','3','4'):
+        parser.error('Choose a preset from 1 to 4')
+    simulation=ScenarioClient(args.broker,args.port,args.slots.split(','))
+    try:
+        if choice in ('1','4'): simulation.run_normal()
+        if choice in ('2','4'): simulation.run_unpaid()
+        if choice in ('3','4'): simulation.run_full()
+    finally:
+        simulation.close()
 
-    # 만차 상태에서 신규 차량 입차 시도
-    print("\n[검증] 만차 상태에서 진입 시도 ➔ 입차 요청")
-    client.publish("parking/gate/entry", json.dumps({"car_num": car, "timestamp": now_str}))
-    time.sleep(2)
-
-if __name__ == "__main__":
-    print("실행할 테스트 프리셋을 선택하세요:")
-    print("1: 정상 차량 시나리오 (12가3456)")
-    print("2: 미정산 차량 출차 거부 (34나5678)")
-    print("3: 만차 시 입차 거부 (56다7890)")
-    print("4: 3종 시나리오 연속 자동 실행")
-    choice = input("선택 (1~4): ").strip()
-
-    if choice == "1":
-        run_preset_1()
-    elif choice == "2":
-        run_preset_2()
-    elif choice == "3":
-        run_preset_3()
-    elif choice == "4":
-        run_preset_1()
-        time.sleep(2)
-        run_preset_2()
-        time.sleep(2)
-        run_preset_3()
-    print("\n[시뮬레이션 완료]")
-    client.loop_stop()
+if __name__=='__main__':
+    main()

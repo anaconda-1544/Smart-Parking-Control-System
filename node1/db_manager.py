@@ -1,121 +1,177 @@
+"""TinyDB parking sessions. Admission reservations and physical occupancy are separate."""
+from __future__ import annotations
+import math
 import os
+import threading
+import time
 from datetime import datetime
+from functools import wraps
+from pathlib import Path
 from tinydb import TinyDB, Query
 
-DB_PATH = os.path.expanduser("~/smart_parking/parking_db.json")
+DB_PATH = os.path.expanduser('~/smart_parking/parking_db.json')
+
+
+def locked(fn):
+    @wraps(fn)
+    def wrapped(self, *args, **kwargs):
+        with self.lock:
+            return fn(self, *args, **kwargs)
+    return wrapped
+
 
 class DBManager:
-    def __init__(self):
-        self.db = TinyDB(DB_PATH, indent=4)
-        self.sessions = self.db.table("parking_sessions")
-        self.slots = self.db.table("parking_slots")
+    def __init__(self, path=None, slot_ids=None, clock=time.monotonic):
+        self.lock = threading.RLock()
+        self.clock = clock
+        self.slot_ids = tuple(slot_ids or os.environ.get('PARKING_SLOT_IDS', 'A1,A2,A3').split(','))
+        self.sensor_timeout = float(os.environ.get('PARKING_SENSOR_TIMEOUT', '15'))
+        if not self.slot_ids or any(not s.strip() for s in self.slot_ids) or len(set(self.slot_ids)) != len(self.slot_ids):
+            raise ValueError('Invalid parking slot IDs')
+        if not math.isfinite(self.sensor_timeout) or self.sensor_timeout <= 0:
+            raise ValueError('Invalid sensor timeout')
+        path = Path(path or os.environ.get('PARKING_DB_PATH', DB_PATH)).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = TinyDB(str(path), indent=4, ensure_ascii=False)
+        self.sessions = self.db.table('parking_sessions')
+        self.slots = self.db.table('parking_slots')
+        self._last_seen = {}
+        self._quotes = {}
         self._init_slots()
 
+    @staticmethod
+    def now():
+        return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+    @locked
     def _init_slots(self):
-        """4.2 주차 구역 규격에 맞춘 A1~A3 구역 초기화"""
-        Q = Query()
-        for slot_id in ["A1", "A2", "A3"]:
-            if not self.slots.search(Q.slot_id == slot_id):
-                self.slots.insert({
-                    "slot_id": slot_id,
-                    "status": "EMPTY",      # 'EMPTY' 또는 'OCCUPIED'
-                    "guide_on": False,      # 빈자리 유도 플래그
-                    "car_num": "",          # 공석 시 빈 문자열
-                    "distance_cm": 0.0,
-                    "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                })
+        q = Query()
+        for slot in self.slot_ids:
+            if not self.slots.search(q.slot_id == slot):
+                self.slots.insert({'slot_id': slot, 'status': 'UNKNOWN', 'guide_on': False,
+                    'car_num': '', 'distance_cm': None, 'updated_at': self.now()})
 
+    def _fresh(self, slot):
+        return slot in self._last_seen and self.clock() - self._last_seen[slot] <= self.sensor_timeout
+
+    @locked
     def get_available_slot(self):
-        """입차 가능한 빈 주차면 조회 (미점유 & 미예약)"""
-        Q = Query()
-        empty = self.slots.search((Q.status == "EMPTY") & (Q.guide_on == False))
-        return empty[0]["slot_id"] if empty else None
+        active = {s.get('slot_id') for s in self.sessions.all() if s.get('state') == 'PARKED'}
+        for s in self.slots.all():
+            sid = s['slot_id']
+            if (sid in self.slot_ids and sid not in active and self._fresh(sid)
+                    and s['status'] == 'EMPTY' and not s.get('guide_on')):
+                return sid
+        return None
 
+    @locked
     def get_next_session_id(self):
-        """session_id AUTOINCREMENT 생성"""
-        all_sessions = self.sessions.all()
-        if not all_sessions:
-            return 1
-        return max(s.get("session_id", 0) for s in all_sessions) + 1
+        return max((s.get('session_id', 0) for s in self.sessions.all()), default=0) + 1
 
-    def create_session(self, car_num, slot_id="A1"):
-        """4.1 규격: 입차 시 parking_sessions 레코드 생성"""
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        new_session = {
-            "session_id": self.get_next_session_id(),
-            "car_num": car_num,
-            "slot_id": slot_id,
-            "entry_time": now_str,
-            "paid": False,
-            "paid_fee": 0,
-            "paid_time": "",
-            "exit_time": "",
-            "state": "PARKED"           # 'PARKED' 또는 'EXITED'
-        }
-        self.sessions.insert(new_session)
-        return new_session
-
+    @locked
     def get_active_session(self, car_num):
-        """출차하지 않고 현재 주차 중인 세션 조회"""
-        Q = Query()
-        res = self.sessions.search((Q.car_num == car_num) & (Q.state == "PARKED"))
-        return res[-1] if res else None
+        q = Query()
+        rows = self.sessions.search((q.car_num == car_num) & (q.state == 'PARKED'))
+        return rows[-1] if rows else None
 
-    def update_slot_status(self, slot_id, status, distance_cm=0.0, car_num=""):
-        """4.2 규격: 초음파 센서 보고(parking/slot/status) 반영"""
-        Q = Query()
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.slots.update({
-            "status": status,
-            "car_num": car_num if status == "OCCUPIED" else "",
-            "distance_cm": distance_cm,
-            "updated_at": now_str
-        }, Q.slot_id == slot_id)
+    @locked
+    def create_session(self, car_num, slot_id=None):
+        if self.get_active_session(car_num) is not None:
+            return None  # A duplicate entry never creates another reservation.
+        available = self.get_available_slot()
+        slot_id = slot_id or available
+        if slot_id is None or slot_id != available:
+            return None
+        row = {'session_id': self.get_next_session_id(), 'car_num': car_num, 'slot_id': slot_id,
+               'entry_time': self.now(), 'paid': False, 'paid_fee': 0, 'paid_time': '',
+               'exit_time': '', 'state': 'PARKED'}
+        self.sessions.insert(row)
+        self.set_guide_flag(slot_id, True)
+        return row
 
+    @locked
+    def update_slot_status(self, slot_id, status, distance_cm=None, car_num=''):
+        if slot_id not in self.slot_ids or status not in ('EMPTY', 'OCCUPIED', 'UNKNOWN'):
+            return False
+        if status != 'UNKNOWN' and (type(distance_cm) not in (int, float)
+                                   or not math.isfinite(distance_cm) or distance_cm < 0):
+            return False
+        self._last_seen[slot_id] = self.clock()
+        rows = [s for s in self.sessions.all() if s.get('slot_id') == slot_id and s.get('state') == 'PARKED']
+        car_num = rows[-1]['car_num'] if rows and status == 'OCCUPIED' else ''
+        changes = {'status': status, 'distance_cm': distance_cm if status != 'UNKNOWN' else None,
+                   'car_num': car_num, 'updated_at': self.now()}
+        if status == 'OCCUPIED':
+            changes['guide_on'] = False
+        self.slots.update(changes, Query().slot_id == slot_id)
+        return True
+
+    @locked
     def set_guide_flag(self, slot_id, guide_on):
-        """자리 유도 플래그 변경"""
-        Q = Query()
-        self.slots.update({"guide_on": guide_on}, Q.slot_id == slot_id)
+        self.slots.update({'guide_on': bool(guide_on)}, Query().slot_id == slot_id)
 
     def calculate_fee_info(self, entry_time_str):
-        """5. 요금 산정식: 기본 1,000원 + 분당 100원"""
-        fmt = "%Y-%m-%d %H:%M:%S"
-        entry_dt = datetime.strptime(entry_time_str, fmt)
-        now_dt = datetime.now()
-        duration_min = max(1, int((now_dt - entry_dt).total_seconds() / 60))
-        fee = 1000 + (duration_min * 100)
-        # 키오스크 표출용 entry_time (HH:MM 포맷)
-        kiosk_entry_time = entry_dt.strftime("%H:%M")
-        return duration_min, fee, kiosk_entry_time
+        entry = datetime.strptime(entry_time_str, '%Y-%m-%d %H:%M:%S')
+        minutes = max(1, int((datetime.now() - entry).total_seconds() / 60))
+        return minutes, 1000 + minutes * 100, entry.strftime('%H:%M')
 
-    def process_payment(self, car_num, paid_fee):
-        """4.1 & 10번 토픽 규격: 사전 정산 결제 완료 반영"""
-        session = self.get_active_session(car_num)
-        if not session:
+    @locked
+    def prepare_payment_quote(self, session):
+        minutes, fee, entry = self.calculate_fee_info(session['entry_time'])
+        if session.get('paid'):
+            fee = session['paid_fee']
+        else:
+            self._quotes[session['session_id']] = (fee, self.clock() + 120)
+        return minutes, fee, entry
+
+    @locked
+    def process_payment(self, car_num, paid_fee, session_id=None):
+        if type(paid_fee) is not int or not 0 <= paid_fee <= 10_000_000:
             return False
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        Q = Query()
-        self.sessions.update({
-            "paid": True,
-            "paid_fee": paid_fee,
-            "paid_time": now_str
-        }, (Q.car_num == car_num) & (Q.state == "PARKED"))
+        session = self.get_active_session(car_num)
+        if session is None or (session_id is not None and session['session_id'] != session_id):
+            return False
+        if session.get('paid'):
+            return paid_fee == session['paid_fee']  # Idempotent QoS1 duplicate.
+        quote = self._quotes.get(session['session_id'])
+        if quote is None or quote[1] < self.clock() or quote[0] != paid_fee:
+            return False
+        self.sessions.update({'paid': True, 'paid_fee': paid_fee, 'paid_time': self.now()},
+                             doc_ids=[session.doc_id])
+        self._quotes.pop(session['session_id'], None)
         return True
 
+    @locked
     def close_session(self, car_num):
-        """4.1 규격: 출차 승인 시 exit_time 기록 및 state를 'EXITED'로 갱신"""
         session = self.get_active_session(car_num)
-        if not session:
+        if session is None or not session.get('paid'):
             return False
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        Q = Query()
-        self.sessions.update({
-            "exit_time": now_str,
-            "state": "EXITED"
-        }, (Q.car_num == car_num) & (Q.state == "PARKED"))
+        self.sessions.update({'exit_time': self.now(), 'state': 'EXITED'}, doc_ids=[session.doc_id])
+        self.set_guide_flag(session['slot_id'], False)
+        # Physical OCCUPIED stays until the sensor reports EMPTY; no double increment.
         return True
 
-if __name__ == "__main__":
-    db = DBManager()
-    print("=== [규격서 100% 반영] DB 초기화 완료 ===")
-    print("초기 parking_slots 테이블:", db.slots.all())
+    @locked
+    def snapshot(self):
+        slots = []
+        active = [s for s in self.sessions.all() if s.get('state') == 'PARKED']
+        reserved = {s.get('slot_id') for s in active}
+        for item in self.slots.all():
+            if item['slot_id'] not in self.slot_ids:
+                continue
+            s = dict(item)
+            if not self._fresh(s['slot_id']):
+                s['status'] = 'UNKNOWN'
+            s['reserved'] = s['slot_id'] in reserved
+            slots.append(s)
+        available = sum(s['status'] == 'EMPTY' and not s['reserved'] and not s['guide_on'] for s in slots)
+        return {'slots': slots, 'sessions': self.sessions.all(), 'capacity': {
+            'total': len(self.slot_ids), 'active_vehicles': len(active),
+            'entry_available': available,
+            'physical_empty': sum(s['status'] == 'EMPTY' for s in slots),
+            'physical_occupied': sum(s['status'] == 'OCCUPIED' for s in slots),
+            'unknown': sum(s['status'] == 'UNKNOWN' for s in slots)}}
+
+    @locked
+    def close(self):
+        self.db.close()
