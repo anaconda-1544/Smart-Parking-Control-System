@@ -173,20 +173,6 @@ class DBManager:
             'unknown': sum(s['status'] == 'UNKNOWN' for s in slots)}}
 
     @locked
-    def reset_slot(self, slot_id):
-        if slot_id not in self.slot_ids:
-            return False
-        now_str = self.now()
-        for s in self.sessions.all():
-            if s.get('slot_id') == slot_id and s.get('state') == 'PARKED':
-                self.sessions.update({'exit_time': now_str, 'state': 'EXITED'}, doc_ids=[s.doc_id])
-        self._last_seen[slot_id] = self.clock()
-        self.slots.update({'status': 'EMPTY', 'guide_on': False, 'car_num': '',
-                           'distance_cm': None, 'updated_at': now_str},
-                          Query().slot_id == slot_id)
-        return True
-
-    @locked
     def get_stats(self):
         today = datetime.now().strftime('%Y-%m-%d')
         sessions = self.sessions.all()

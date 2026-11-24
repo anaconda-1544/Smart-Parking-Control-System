@@ -99,14 +99,12 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(self.server.env_state['sensor_ok'])
         self.assertIsNone(self.server.env_state['temp'])
 
-    def test_slot_reset_and_dashboard_stats_events(self):
+    def test_dashboard_stats_and_events(self):
         c=self.server.app.test_client()
         self.send('parking/gate/entry',{'car_num':'12가3456'})
-        self.assertEqual(c.get('/api/status').json['capacity']['entry_available'],2)
-        res=c.post('/api/slot_reset',json={'slot_id':'A1'})
-        self.assertEqual(res.status_code,200)
         status=c.get('/api/status').json
-        self.assertEqual(status['capacity']['entry_available'],3)
+        self.assertEqual(status['capacity']['entry_available'],2)
+        self.assertEqual(status['stats']['occupancy_rate'],33)
         self.assertIn('today_revenue',status['stats'])
         self.assertTrue(len(status['events'])>=1)
 

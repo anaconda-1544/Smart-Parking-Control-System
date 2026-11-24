@@ -40,6 +40,7 @@ try:
     GPIO.setup(LED_BLUE, GPIO.OUT, initial=GPIO.LOW)
     GPIO.setup(BUZZER, GPIO.OUT, initial=GPIO.LOW)
     GPIO.setup(BTN_EMERGENCY, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+    buzzer_pwm = GPIO.PWM(BUZZER, 2000)
     GPIO_AVAILABLE = True
     logger.info("[HW] GPIO 초기화 성공 (물리 제어 활성화)")
 except Exception as e:
@@ -79,6 +80,8 @@ try:
 except Exception:
     mqtt_client = mqtt.Client()
 
+buzzer_lock = threading.Lock()
+
 def trigger_hw_feedback(led_pin, duration=1.0, beep=False):
     """관제실 LED 및 부저 피드백 제어 스레드"""
     if not GPIO_AVAILABLE:
@@ -86,11 +89,13 @@ def trigger_hw_feedback(led_pin, duration=1.0, beep=False):
     def _run():
         GPIO.output(led_pin, GPIO.HIGH)
         if beep:
-            GPIO.output(BUZZER, GPIO.HIGH)
-        time.sleep(duration)
+            with buzzer_lock:
+                buzzer_pwm.start(50)
+                time.sleep(duration)
+                buzzer_pwm.stop()
+        else:
+            time.sleep(duration)
         GPIO.output(led_pin, GPIO.LOW)
-        if beep:
-            GPIO.output(BUZZER, GPIO.LOW)
     threading.Thread(target=_run, daemon=True).start()
 
 def on_connect(client, userdata, flags, rc, properties=None):
@@ -263,8 +268,6 @@ HTML_DASHBOARD = """
         .btn:hover { opacity: 0.9; }
         .btn-fan { background: #3498db; }
         .btn-cam { background: #2ecc71; padding: 7px 14px; }
-        .btn-reset { background: #7f8c8d; padding: 4px 10px; font-size: 12px; }
-        .btn-reset:hover { background: #e67e22; }
         .event-list { max-height: 220px; overflow-y: auto; background: #1a1e24; border-radius: 6px; padding: 8px 12px; font-size: 13px; }
         .event-item { padding: 5px 0; border-bottom: 1px solid #2c323d; display: flex; gap: 10px; align-items: center; }
         .event-item:last-child { border-bottom: none; }
@@ -329,7 +332,7 @@ HTML_DASHBOARD = """
         <h3>실시간 주차면 상태 (parking_slots)</h3>
         <table>
             <thead>
-                <tr><th>구역 ID</th><th>상태</th><th>주차 차량</th><th>감지 거리</th><th>유도 플래그</th><th>최종 갱신</th><th>제어</th></tr>
+                <tr><th>구역 ID</th><th>상태</th><th>주차 차량</th><th>감지 거리</th><th>유도 플래그</th><th>최종 갱신</th></tr>
             </thead>
             <tbody id="slots-body">
                 {% for s in slots %}
@@ -340,7 +343,6 @@ HTML_DASHBOARD = """
                     <td>{{ s.distance_cm }} cm</td>
                     <td><span class="badge {{ 'guide' if s.guide_on else '' }}">{{ 'ON' if s.guide_on else 'OFF' }}</span></td>
                     <td>{{ s.updated_at }}</td>
-                    <td><button type="button" class="btn btn-reset" onclick="resetSlot('{{ s.slot_id }}')">초기화</button></td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -406,13 +408,6 @@ HTML_DASHBOARD = """
             fetchStatus();
         }
 
-        async function resetSlot(slotId) {
-            const res = await fetch('/api/slot_reset', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({slot_id: slotId}) });
-            const data = await res.json();
-            showToast(data.message || `${slotId} 초기화 완료`);
-            fetchStatus();
-        }
-
         async function autoFan() {
             await fetch('/api/fan_toggle', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({mode: 'AUTO'})});
             fetchStatus();
@@ -459,7 +454,6 @@ HTML_DASHBOARD = """
                         <td>${s.distance_cm} cm</td>
                         <td><span class="badge ${s.guide_on ? 'guide' : ''}">${s.guide_on ? 'ON' : 'OFF'}</span></td>
                         <td>${s.updated_at}</td>
-                        <td><button type="button" class="btn btn-reset" onclick="resetSlot('${s.slot_id}')">초기화</button></td>
                     </tr>
                 `).join('');
 
@@ -561,17 +555,6 @@ def api_fan_toggle():
     env_state["mode"] = ctrl_msg["mode"]
     # Actual fan state is updated by Node 3 telemetry, not by sending a command.
     return jsonify({"ok": True, "fan_on": env_state["fan_on"], "message": f"환기팬 {new_cmd} 명령 전송 완료"})
-
-@app.route("/api/slot_reset", methods=["POST"])
-def api_slot_reset():
-    body = request.get_json(silent=True) or {}
-    slot_id = body.get("slot_id") if isinstance(body, dict) else None
-    if not isinstance(slot_id, str) or not db.reset_slot(slot_id):
-        return jsonify({"ok": False, "message": "Invalid slot_id"}), 400
-    _publish(mqtt_client, "parking/slot/guide", {"slot_id": slot_id, "guide_on": False, "car_num": ""})
-    logger.warning("[ADMIN] 수동 슬롯 초기화: 구역=%s", slot_id)
-    add_event("INFO", "슬롯초기화", f"{slot_id} 구역 수동 초기화 완료")
-    return jsonify({"ok": True, "slot_id": slot_id, "message": f"{slot_id} 구역 초기화 완료"})
 
 if __name__ == "__main__":
     mqtt_host = os.environ.get("MQTT_HOST", "localhost")
