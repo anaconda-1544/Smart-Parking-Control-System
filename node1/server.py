@@ -1,3 +1,5 @@
+from collections import deque
+from datetime import datetime
 import json
 import logging
 import math
@@ -56,6 +58,18 @@ env_state = {
     "fan_on": False,
     "mode": "AUTO"  # 'AUTO' 또는 'MANUAL'
 }
+
+event_logs = deque(maxlen=20)
+event_lock = threading.Lock()
+
+def add_event(level, category, message):
+    ts = datetime.now().strftime("%H:%M:%S")
+    with event_lock:
+        event_logs.appendleft({"time": ts, "level": level, "category": category, "message": message})
+
+def get_events():
+    with event_lock:
+        return list(event_logs)
 
 # ==========================================
 # 3. MQTT 핸들러 및 비즈니스 로직
@@ -123,10 +137,12 @@ def on_message(client, userdata, msg):
         if session is None:
             reason = "DUPLICATE" if duplicate else "FULL"
             logger.warning("입차 거부: 차량=%s 사유=%s", car, reason)
+            add_event("WARN", "입차거부", f"{car} ({reason})")
             _publish(client, "parking/gate/control", {"cmd": "DENY", "reason": reason})
             trigger_hw_feedback(LED_RED, 1, beep=True)
             return
         logger.info("입차 승인: 차량=%s 구역=%s 세션=%s", car, session["slot_id"], session["session_id"])
+        add_event("OK", "입차승인", f"{car} → {session['slot_id']} 배정")
         _publish(client, "parking/gate/control", {"cmd": "OPEN", "reason": "ENTRY_OK"})
         _publish(client, "parking/slot/guide", {"slot_id": session["slot_id"], "guide_on": True, "car_num": car})
         trigger_hw_feedback(LED_GREEN, 1)
@@ -135,8 +151,10 @@ def on_message(client, userdata, msg):
         approved = db.close_session(car)
         if approved:
             logger.info("출차 승인: 차량=%s", car)
+            add_event("OK", "출차승인", f"{car} 정상 출차")
         else:
             logger.warning("출차 거부: 차량=%s 사유=UNPAID", car)
+            add_event("WARN", "출차거부", f"{car} (미정산 UNPAID)")
         _publish(client, "parking/gate/control", {"cmd": "OPEN" if approved else "DENY",
                                                    "reason": "EXIT_OK" if approved else "UNPAID"})
         trigger_hw_feedback(LED_GREEN if approved else LED_RED, 1, beep=not approved)
@@ -168,6 +186,7 @@ def on_message(client, userdata, msg):
         logger.info("환경 상태 갱신: 온도=%s 습도=%s 경보=%s 팬=%s",
                     temp, humi, payload["is_warning"], payload["fan_on"])
         if env_state["is_warning"]:
+            add_event("WARN", "환경경보", f"온도 {temp}°C / 습도 {humi}% 임계치 초과")
             trigger_hw_feedback(LED_RED, .5, beep=True)
 
     elif topic == "parking/pay/query":
@@ -193,9 +212,11 @@ def on_message(client, userdata, msg):
             accepted = db.process_payment(car, fee, payload.get("session_id"))
         if not accepted:
             logger.warning("정산 거부: 차량=%s", car)
+            add_event("WARN", "정산거부", f"{car} (요금/세션 불일치)")
             return
         result = "중복 정산 확인" if already_paid else "사전 정산 완료"
         logger.info("%s: 차량=%s 세션=%s 요금=%d원", result, car, session["session_id"], fee)
+        add_event("OK", result, f"{car} ({fee:,}원)")
         trigger_hw_feedback(LED_BLUE, 1)
 
 mqtt_client.on_connect = on_connect
@@ -211,6 +232,7 @@ def emergency_button_watcher():
         # 풀업 저항 상태이므로 버튼 누르면 LOW
         if GPIO.input(BTN_EMERGENCY) == GPIO.LOW:
             logger.warning("[EMERGENCY] 관제실 물리 비상 개방 스위치 눌림")
+            add_event("WARN", "비상개방", "관제실 물리 비상 스위치 눌림")
             resp = {"cmd": "OPEN", "reason": "EMERGENCY"}
             mqtt_client.publish("parking/gate/control", json.dumps(resp))
             trigger_hw_feedback(LED_GREEN, 3.0)
@@ -241,6 +263,14 @@ HTML_DASHBOARD = """
         .btn:hover { opacity: 0.9; }
         .btn-fan { background: #3498db; }
         .btn-cam { background: #2ecc71; padding: 7px 14px; }
+        .btn-reset { background: #7f8c8d; padding: 4px 10px; font-size: 12px; }
+        .btn-reset:hover { background: #e67e22; }
+        .event-list { max-height: 220px; overflow-y: auto; background: #1a1e24; border-radius: 6px; padding: 8px 12px; font-size: 13px; }
+        .event-item { padding: 5px 0; border-bottom: 1px solid #2c323d; display: flex; gap: 10px; align-items: center; }
+        .event-item:last-child { border-bottom: none; }
+        .ev-OK { background: #27ae60; }
+        .ev-WARN { background: #e74c3c; }
+        .ev-INFO { background: #3498db; }
         .cam-bar { display: flex; gap: 8px; margin: 10px 0; }
         .cam-bar input { flex: 1; padding: 7px 10px; border-radius: 5px; border: 1px solid #444; background: #1a1e24; color: #fff; }
         .cam-box { background: #000; width: 100%; min-height: 180px; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: #888; overflow: hidden; }
@@ -267,6 +297,8 @@ HTML_DASHBOARD = """
         <span> | 입차 세션: <span id="active-vehicles">{{ capacity.active_vehicles }}</span></span>
         <span> | 센서상 빈자리: <span id="physical-empty">{{ capacity.physical_empty }}</span></span>
         <span> | 확인 불가: <span id="unknown-slots">{{ capacity.unknown }}</span></span>
+        <span> | 점유율: <b id="occupancy-rate">{{ stats.occupancy_rate }}</b>%</span>
+        <span> | 오늘 누적 매출: <b id="today-revenue">{{ "{:,}".format(stats.today_revenue) }}</b>원 (<span id="today-paid-count">{{ stats.today_paid_count }}</span>건)</span>
         <p>입차 승인 시 공간을 예약합니다. 센서 점유 보고는 잔여석을 다시 차감하지 않습니다.</p>
     </div>
     <div class="grid">
@@ -297,7 +329,7 @@ HTML_DASHBOARD = """
         <h3>실시간 주차면 상태 (parking_slots)</h3>
         <table>
             <thead>
-                <tr><th>구역 ID</th><th>상태</th><th>주차 차량</th><th>감지 거리</th><th>유도 플래그</th><th>최종 갱신</th></tr>
+                <tr><th>구역 ID</th><th>상태</th><th>주차 차량</th><th>감지 거리</th><th>유도 플래그</th><th>최종 갱신</th><th>제어</th></tr>
             </thead>
             <tbody id="slots-body">
                 {% for s in slots %}
@@ -308,6 +340,7 @@ HTML_DASHBOARD = """
                     <td>{{ s.distance_cm }} cm</td>
                     <td><span class="badge {{ 'guide' if s.guide_on else '' }}">{{ 'ON' if s.guide_on else 'OFF' }}</span></td>
                     <td>{{ s.updated_at }}</td>
+                    <td><button type="button" class="btn btn-reset" onclick="resetSlot('{{ s.slot_id }}')">초기화</button></td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -338,6 +371,17 @@ HTML_DASHBOARD = """
         </table>
     </div>
 
+    <div class="card">
+        <h3>실시간 관제 이벤트 로그 (최근 20건)</h3>
+        <div id="event-list" class="event-list">
+            {% for ev in events %}
+            <div class="event-item"><span style="color:#9aa5b1;">{{ ev.time }}</span><span class="badge ev-{{ ev.level }}">{{ ev.category }}</span><span>{{ ev.message }}</span></div>
+            {% else %}
+            <div style="color:#888;">수신된 이벤트가 없습니다.</div>
+            {% endfor %}
+        </div>
+    </div>
+
     <div id="toast" class="toast"></div>
 
     <script>
@@ -359,6 +403,13 @@ HTML_DASHBOARD = """
             const res = await fetch('/api/fan_toggle', { method: 'POST' });
             const data = await res.json();
             showToast(data.message || '환기팬 제어 전송 완료');
+            fetchStatus();
+        }
+
+        async function resetSlot(slotId) {
+            const res = await fetch('/api/slot_reset', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({slot_id: slotId}) });
+            const data = await res.json();
+            showToast(data.message || `${slotId} 초기화 완료`);
             fetchStatus();
         }
 
@@ -408,6 +459,7 @@ HTML_DASHBOARD = """
                         <td>${s.distance_cm} cm</td>
                         <td><span class="badge ${s.guide_on ? 'guide' : ''}">${s.guide_on ? 'ON' : 'OFF'}</span></td>
                         <td>${s.updated_at}</td>
+                        <td><button type="button" class="btn btn-reset" onclick="resetSlot('${s.slot_id}')">초기화</button></td>
                     </tr>
                 `).join('');
 
@@ -426,6 +478,31 @@ HTML_DASHBOARD = """
                     </tr>
                 `).join('');
 
+                if (data.stats) {
+                    document.getElementById('occupancy-rate').textContent = data.stats.occupancy_rate;
+                    document.getElementById('today-revenue').textContent = Number(data.stats.today_revenue || 0).toLocaleString('ko-KR');
+                    document.getElementById('today-paid-count').textContent = data.stats.today_paid_count;
+                }
+                if (Array.isArray(data.events)) {
+                    const evBox = document.getElementById('event-list');
+                    evBox.innerHTML = '';
+                    if (data.events.length === 0) {
+                        const emptyDiv = document.createElement('div');
+                        emptyDiv.style.color = '#888';
+                        emptyDiv.textContent = '수신된 이벤트가 없습니다.';
+                        evBox.appendChild(emptyDiv);
+                    } else {
+                        data.events.forEach(ev => {
+                            const row = document.createElement('div');
+                            row.className = 'event-item';
+                            const t = document.createElement('span'); t.style.color = '#9aa5b1'; t.textContent = ev.time;
+                            const b = document.createElement('span'); b.className = `badge ev-${ev.level}`; b.textContent = ev.category;
+                            const m = document.createElement('span'); m.textContent = ev.message;
+                            row.append(t, b, m);
+                            evBox.appendChild(row);
+                        });
+                    }
+                }
                 document.getElementById('last-sync').textContent = new Date().toLocaleTimeString('ko-KR');
             } catch (e) {
                 console.error('상태 동기화 오류:', e);
@@ -450,18 +527,22 @@ HTML_DASHBOARD = """
 def dashboard():
     snapshot = db.snapshot()
     return render_template_string(HTML_DASHBOARD, slots=snapshot["slots"],
-                                  sessions=snapshot["sessions"], capacity=snapshot["capacity"], env=env_state)
+                                  sessions=snapshot["sessions"], capacity=snapshot["capacity"],
+                                  env=env_state, stats=db.get_stats(), events=get_events())
 
 @app.route("/api/status")
 def api_status():
     snapshot = db.snapshot()
     snapshot["env"] = dict(env_state)
+    snapshot["stats"] = db.get_stats()
+    snapshot["events"] = get_events()
     return jsonify(snapshot)
 
 @app.route("/api/emergency_open", methods=["POST"])
 def api_emergency_open():
     resp = {"cmd": "OPEN", "reason": "EMERGENCY"}
     logger.warning("[EMERGENCY] 관제 화면 비상 개방 요청")
+    add_event("WARN", "비상개방", "관제 웹에서 차단기 비상 개방 실행")
     mqtt_client.publish("parking/gate/control", json.dumps(resp))
     trigger_hw_feedback(LED_GREEN, 2.0)
     return jsonify({"ok": True, "message": "🚨 차단기 비상 개방 명령 전송 완료"})
@@ -475,10 +556,22 @@ def api_fan_toggle():
     new_cmd = "AUTO" if automatic else ("OFF" if env_state["fan_on"] else "ON")
     ctrl_msg = {"fan_cmd": new_cmd, "mode": "AUTO" if automatic else "MANUAL"}
     logger.info("환기팬 제어 요청: 명령=%s 모드=%s", new_cmd, ctrl_msg["mode"])
+    add_event("INFO", "환기팬", f"{new_cmd} ({ctrl_msg['mode']})")
     mqtt_client.publish("parking/env/control", json.dumps(ctrl_msg))
     env_state["mode"] = ctrl_msg["mode"]
     # Actual fan state is updated by Node 3 telemetry, not by sending a command.
     return jsonify({"ok": True, "fan_on": env_state["fan_on"], "message": f"환기팬 {new_cmd} 명령 전송 완료"})
+
+@app.route("/api/slot_reset", methods=["POST"])
+def api_slot_reset():
+    body = request.get_json(silent=True) or {}
+    slot_id = body.get("slot_id") if isinstance(body, dict) else None
+    if not isinstance(slot_id, str) or not db.reset_slot(slot_id):
+        return jsonify({"ok": False, "message": "Invalid slot_id"}), 400
+    _publish(mqtt_client, "parking/slot/guide", {"slot_id": slot_id, "guide_on": False, "car_num": ""})
+    logger.warning("[ADMIN] 수동 슬롯 초기화: 구역=%s", slot_id)
+    add_event("INFO", "슬롯초기화", f"{slot_id} 구역 수동 초기화 완료")
+    return jsonify({"ok": True, "slot_id": slot_id, "message": f"{slot_id} 구역 초기화 완료"})
 
 if __name__ == "__main__":
     mqtt_host = os.environ.get("MQTT_HOST", "localhost")

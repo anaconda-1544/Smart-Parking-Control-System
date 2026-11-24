@@ -173,5 +173,34 @@ class DBManager:
             'unknown': sum(s['status'] == 'UNKNOWN' for s in slots)}}
 
     @locked
+    def reset_slot(self, slot_id):
+        if slot_id not in self.slot_ids:
+            return False
+        now_str = self.now()
+        for s in self.sessions.all():
+            if s.get('slot_id') == slot_id and s.get('state') == 'PARKED':
+                self.sessions.update({'exit_time': now_str, 'state': 'EXITED'}, doc_ids=[s.doc_id])
+        self._last_seen[slot_id] = self.clock()
+        self.slots.update({'status': 'EMPTY', 'guide_on': False, 'car_num': '',
+                           'distance_cm': None, 'updated_at': now_str},
+                          Query().slot_id == slot_id)
+        return True
+
+    @locked
+    def get_stats(self):
+        today = datetime.now().strftime('%Y-%m-%d')
+        sessions = self.sessions.all()
+        today_paid = [s for s in sessions if s.get('paid') and str(s.get('paid_time', '')).startswith(today)]
+        total_revenue = sum(int(s.get('paid_fee', 0) or 0) for s in today_paid)
+        active_count = sum(1 for s in sessions if s.get('state') == 'PARKED')
+        total_slots = len(self.slot_ids)
+        occupancy_rate = round((active_count / total_slots) * 100) if total_slots else 0
+        return {
+            'today_revenue': total_revenue,
+            'today_paid_count': len(today_paid),
+            'occupancy_rate': occupancy_rate,
+        }
+
+    @locked
     def close(self):
         self.db.close()
