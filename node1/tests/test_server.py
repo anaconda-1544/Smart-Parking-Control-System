@@ -56,11 +56,37 @@ class ServerTests(unittest.TestCase):
         self.send('parking/gate/entry',{'car_num':'12가3456'})
         self.send('parking/gate/exit',{'car_num':'12가3456'})
         self.assertEqual(self.capture.messages[-1][1],{'cmd':'DENY','reason':'UNPAID'})
+    def test_payment_log_distinguishes_rejection_success_and_retry(self):
+        car = '12가3456'
+        self.send('parking/gate/entry', {'car_num': car})
+        self.send('parking/pay/query', {'car_num': car})
+        quote = self.capture.messages[-1][1]
+        payment = {'car_num': car, 'paid_fee': quote['fee'], 'session_id': quote['session_id']}
+
+        with self.assertLogs('node1', level='INFO') as captured:
+            self.send('parking/pay/done', {**payment, 'paid_fee': quote['fee'] - 1})
+            self.assertFalse(self.db.get_active_session(car)['paid'])
+            self.send('parking/pay/done', payment)
+            self.send('parking/pay/done', payment)
+
+        self.assertEqual(
+            [record.getMessage().split(':', 1)[0] for record in captured.records],
+            ['정산 거부', '사전 정산 완료', '중복 정산 확인'],
+        )
+        self.assertTrue(self.db.get_active_session(car)['paid'])
+
     def test_malformed_and_retained_messages_are_ignored(self):
-        for p in [[],None,1,{'car_num':[]},{'car_num':'<script>'}]:
-            self.send('parking/gate/entry',p)
-        self.send('parking/gate/entry',{'car_num':'12가3456'},retain=True)
-        self.assertEqual(self.capture.messages,[]); self.assertEqual(self.db.sessions.all(),[])
+        topic = 'parking/gate/entry'
+        with self.assertLogs('node1', level='WARNING') as captured:
+            malformed = types.SimpleNamespace(topic=topic, payload=b'{', retain=False)
+            self.server.on_message(self.capture, None, malformed)
+            for payload in [[], None, 1, {'car_num': []}, {'car_num': '<script>'}]:
+                self.send(topic, payload)
+            self.send(topic, {'car_num': '12가3456'}, retain=True)
+        self.assertIn('잘못된 JSON 수신', captured.output[0])
+        self.assertIn('retained 메시지 무시', captured.output[-1])
+        self.assertEqual(self.capture.messages, [])
+        self.assertEqual(self.db.sessions.all(), [])
     def test_api_capacity_and_auto_command(self):
         c=self.server.app.test_client()
         self.assertEqual(c.get('/api/status').json['capacity']['entry_available'],3)

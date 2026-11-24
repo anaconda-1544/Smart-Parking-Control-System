@@ -1,13 +1,21 @@
 import json
-import os
+import logging
 import math
+import os
 import re
+import sys
 import threading
 import time
-from datetime import datetime
 from flask import Flask, jsonify, render_template_string, request
 import paho.mqtt.client as mqtt
 from db_manager import DBManager
+
+logger = logging.getLogger("node1")
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding="utf-8")
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout,
+                        format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 
 # ==========================================
 # 1. GPIO 하드웨어 매핑 (BCM 핀 번호)
@@ -31,9 +39,9 @@ try:
     GPIO.setup(BUZZER, GPIO.OUT, initial=GPIO.LOW)
     GPIO.setup(BTN_EMERGENCY, GPIO.IN, pull_up_down=GPIO.PUD_UP)
     GPIO_AVAILABLE = True
-    print("[HW] GPIO 초기화 성공 (물리 제어 활성화)")
+    logger.info("[HW] GPIO 초기화 성공 (물리 제어 활성화)")
 except Exception as e:
-    print(f"[HW] GPIO 비활성화 모드 (가상 시뮬레이션 가능): {e}")
+    logger.info("[HW] GPIO 비활성화 모드 (가상 시뮬레이션 가능): %s", e)
 
 # ==========================================
 # 2. 서버 메모리 캐시 및 DB 초기화
@@ -72,9 +80,10 @@ def trigger_hw_feedback(led_pin, duration=1.0, beep=False):
     threading.Thread(target=_run, daemon=True).start()
 
 def on_connect(client, userdata, flags, rc, properties=None):
-    print("[MQTT] 브로커 연결 성공. 토픽 구독 시작...")
     if rc != 0:
+        logger.warning("[MQTT] 브로커 연결 거부: %s", rc)
         return
+    logger.info("[MQTT] 브로커 연결 성공. 토픽 구독 시작...")
     # 구독 토픽 등록
     client.subscribe("parking/gate/entry")
     client.subscribe("parking/gate/exit")
@@ -88,18 +97,22 @@ def _publish(client, topic, payload):
 
 
 def on_message(client, userdata, msg):
+    topic = msg.topic
     if getattr(msg, "retain", False):
+        logger.warning("[MQTT] retained 메시지 무시: %s", topic)
         return  # Old gate/payment commands must not be replayed on reconnect.
     try:
         payload = json.loads(msg.payload.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
+        logger.warning("[MQTT] 잘못된 JSON 수신: %s", topic)
         return
     if not isinstance(payload, dict):
+        logger.warning("[MQTT] JSON 객체가 아닌 메시지 무시: %s", topic)
         return
-    topic = msg.topic
     car = payload.get("car_num", "")
     if topic in ("parking/gate/entry", "parking/gate/exit", "parking/pay/query", "parking/pay/done"):
         if not isinstance(car, str) or not re.fullmatch(r"[0-9가-힣]{4,12}", car.strip()):
+            logger.warning("[MQTT] 잘못된 차량번호로 메시지 무시: %s", topic)
             return
         car = car.strip()
 
@@ -108,35 +121,52 @@ def on_message(client, userdata, msg):
             duplicate = db.get_active_session(car) is not None
             session = None if duplicate else db.create_session(car)
         if session is None:
-            _publish(client, "parking/gate/control", {"cmd": "DENY", "reason": "DUPLICATE" if duplicate else "FULL"})
+            reason = "DUPLICATE" if duplicate else "FULL"
+            logger.warning("입차 거부: 차량=%s 사유=%s", car, reason)
+            _publish(client, "parking/gate/control", {"cmd": "DENY", "reason": reason})
             trigger_hw_feedback(LED_RED, 1, beep=True)
             return
+        logger.info("입차 승인: 차량=%s 구역=%s 세션=%s", car, session["slot_id"], session["session_id"])
         _publish(client, "parking/gate/control", {"cmd": "OPEN", "reason": "ENTRY_OK"})
         _publish(client, "parking/slot/guide", {"slot_id": session["slot_id"], "guide_on": True, "car_num": car})
         trigger_hw_feedback(LED_GREEN, 1)
 
     elif topic == "parking/gate/exit":
         approved = db.close_session(car)
+        if approved:
+            logger.info("출차 승인: 차량=%s", car)
+        else:
+            logger.warning("출차 거부: 차량=%s 사유=UNPAID", car)
         _publish(client, "parking/gate/control", {"cmd": "OPEN" if approved else "DENY",
                                                    "reason": "EXIT_OK" if approved else "UNPAID"})
         trigger_hw_feedback(LED_GREEN if approved else LED_RED, 1, beep=not approved)
 
     elif topic == "parking/slot/status":
         sid, status = payload.get("slot_id"), payload.get("status")
-        if isinstance(sid, str) and isinstance(status, str):
-            db.update_slot_status(sid, status, payload.get("distance_cm"))
+        distance = payload.get("distance_cm")
+        if not (isinstance(sid, str) and isinstance(status, str)
+                and db.update_slot_status(sid, status, distance)):
+            logger.warning("[MQTT] 주차면 상태 무시: 구역 ID, 상태, 감지 거리 확인")
+            return
+        logger.info("주차면 상태 갱신: 구역=%s 상태=%s 거리=%s",
+                    sid, status, None if status == "UNKNOWN" else distance)
 
     elif topic == "parking/env/warning":
         temp, humi = payload.get("temp"), payload.get("humi")
         numeric = lambda x: type(x) in (int, float) and math.isfinite(x)
         if temp is not None and (not numeric(temp) or not -40 <= temp <= 80):
+            logger.warning("[MQTT] 환경 상태 무시: 잘못된 온도")
             return
         if humi is not None and (not numeric(humi) or not 0 <= humi <= 100):
+            logger.warning("[MQTT] 환경 상태 무시: 잘못된 습도")
             return
         if type(payload.get("fan_on")) is not bool or type(payload.get("is_warning")) is not bool:
+            logger.warning("[MQTT] 환경 상태 무시: 잘못된 팬 또는 경보 상태")
             return
         env_state.update(temp=temp, humi=humi, is_warning=payload["is_warning"],
                          fan_on=payload["fan_on"], sensor_ok=temp is not None and humi is not None)
+        logger.info("환경 상태 갱신: 온도=%s 습도=%s 경보=%s 팬=%s",
+                    temp, humi, payload["is_warning"], payload["fan_on"])
         if env_state["is_warning"]:
             trigger_hw_feedback(LED_RED, .5, beep=True)
 
@@ -152,10 +182,21 @@ def on_message(client, userdata, msg):
                 resp = {"car_num": car, "found": False, "entry_time": "-",
                         "duration_min": 0, "fee": 0, "paid": False}
         _publish(client, "parking/pay/response", resp)
+        logger.info("키오스크 요금 응답: 차량=%s 조회=%s 정산=%s 요금=%s원",
+                    car, resp["found"], resp["paid"], resp["fee"])
 
     elif topic == "parking/pay/done":
-        if db.process_payment(car, payload.get("paid_fee"), payload.get("session_id")):
-            trigger_hw_feedback(LED_BLUE, 1)
+        fee = payload.get("paid_fee")
+        with db.lock:
+            session = db.get_active_session(car)
+            already_paid = session is not None and session.get("paid", False)
+            accepted = db.process_payment(car, fee, payload.get("session_id"))
+        if not accepted:
+            logger.warning("정산 거부: 차량=%s", car)
+            return
+        result = "중복 정산 확인" if already_paid else "사전 정산 완료"
+        logger.info("%s: 차량=%s 세션=%s 요금=%d원", result, car, session["session_id"], fee)
+        trigger_hw_feedback(LED_BLUE, 1)
 
 mqtt_client.on_connect = on_connect
 mqtt_client.on_message = on_message
@@ -169,7 +210,7 @@ def emergency_button_watcher():
     while True:
         # 풀업 저항 상태이므로 버튼 누르면 LOW
         if GPIO.input(BTN_EMERGENCY) == GPIO.LOW:
-            print("[EMERGENCY] 관제실 물리 비상 개방 스위치 눌림!")
+            logger.warning("[EMERGENCY] 관제실 물리 비상 개방 스위치 눌림")
             resp = {"cmd": "OPEN", "reason": "EMERGENCY"}
             mqtt_client.publish("parking/gate/control", json.dumps(resp))
             trigger_hw_feedback(LED_GREEN, 3.0)
@@ -420,6 +461,7 @@ def api_status():
 @app.route("/api/emergency_open", methods=["POST"])
 def api_emergency_open():
     resp = {"cmd": "OPEN", "reason": "EMERGENCY"}
+    logger.warning("[EMERGENCY] 관제 화면 비상 개방 요청")
     mqtt_client.publish("parking/gate/control", json.dumps(resp))
     trigger_hw_feedback(LED_GREEN, 2.0)
     return jsonify({"ok": True, "message": "🚨 차단기 비상 개방 명령 전송 완료"})
@@ -432,18 +474,22 @@ def api_fan_toggle():
     automatic = body.get("mode") == "AUTO"
     new_cmd = "AUTO" if automatic else ("OFF" if env_state["fan_on"] else "ON")
     ctrl_msg = {"fan_cmd": new_cmd, "mode": "AUTO" if automatic else "MANUAL"}
+    logger.info("환기팬 제어 요청: 명령=%s 모드=%s", new_cmd, ctrl_msg["mode"])
     mqtt_client.publish("parking/env/control", json.dumps(ctrl_msg))
     env_state["mode"] = ctrl_msg["mode"]
     # Actual fan state is updated by Node 3 telemetry, not by sending a command.
     return jsonify({"ok": True, "fan_on": env_state["fan_on"], "message": f"환기팬 {new_cmd} 명령 전송 완료"})
 
 if __name__ == "__main__":
-    # MQTT 브로커 연결 시작
-    mqtt_client.connect(os.environ.get("MQTT_HOST", "localhost"), int(os.environ.get("MQTT_PORT", "1883")), 60)
+    mqtt_host = os.environ.get("MQTT_HOST", "localhost")
+    mqtt_port = int(os.environ.get("MQTT_PORT", "1883"))
+    web_host = os.environ.get("WEB_HOST", "0.0.0.0")
+    web_port = int(os.environ.get("WEB_PORT", "8080"))
+    logger.info("관제 서버 시작: MQTT=%s:%d 웹=%s:%d", mqtt_host, mqtt_port, web_host, web_port)
+    mqtt_client.connect(mqtt_host, mqtt_port, 60)
     mqtt_client.loop_start()
-    print("=== [Node 1 메인 관제 서버 가동 (포트 8080)] ===")
     try:
-        app.run(host=os.environ.get("WEB_HOST", "0.0.0.0"), port=int(os.environ.get("WEB_PORT", "8080")), debug=False)
+        app.run(host=web_host, port=web_port, debug=False)
     finally:
         mqtt_client.disconnect()
         mqtt_client.loop_stop()

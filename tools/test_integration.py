@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -39,6 +39,23 @@ def wait(check,timeout=6):
         time.sleep(.05)
     raise AssertionError('Condition timed out')
 
+def stop_server(server):
+    if server.poll() is not None:
+        return
+    if os.name == 'nt':
+        # The Windows venv launcher can leave the server and its DB handle open.
+        result = subprocess.run(['taskkill', '/PID', str(server.pid), '/T', '/F'],
+                                capture_output=True, timeout=5)
+        if server.poll() is None:
+            result.check_returncode()
+    else:
+        server.terminate()
+    try:
+        server.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait(timeout=5)
+
 def exercise(args,mqtt_port,web_port,temp):
     import paho.mqtt.client as mqtt
     node3=Path(args.node3_dir); node4=Path(args.node4_dir)
@@ -50,12 +67,15 @@ def exercise(args,mqtt_port,web_port,temp):
     cfg3=json.loads((node3/'config.example.json').read_text(encoding='utf-8'))
     cfg4=json.loads((node4/'config.example.json').read_text(encoding='utf-8'))
     for cfg in (cfg3,cfg4): cfg.update(mqtt_host='127.0.0.1',mqtt_port=mqtt_port)
-    cfg4['node1_status_url']=f'http://127.0.0.1:{web_port}/api/status'
+    node1_url=f'http://127.0.0.1:{web_port}'
+    cfg4['node1_status_url']=f'{node1_url}/api/status'
     cfg4['request_timeout_seconds']=3
     cfg4['connection_timeout_seconds']=3
     environment=dict(os.environ, PYTHONIOENCODING='utf-8', PARKING_DISABLE_GPIO='1',
         PARKING_DB_PATH=str(Path(temp)/'isolated-db.json'), MQTT_HOST='127.0.0.1',
-        MQTT_PORT=str(mqtt_port), WEB_HOST='127.0.0.1',WEB_PORT=str(web_port),PARKING_SENSOR_TIMEOUT='60')
+        MQTT_PORT=str(mqtt_port), WEB_HOST='127.0.0.1',WEB_PORT=str(web_port),
+        PARKING_SLOT_IDS='A1,A2,A3', PARKING_SENSOR_TIMEOUT='60')
+    environment.pop('PYTHONUNBUFFERED', None)
     server=None; auxiliary=None; transport=None; backend=None
     results=[]
     log_path=Path(temp)/'node1.log'
@@ -65,6 +85,12 @@ def exercise(args,mqtt_port,web_port,temp):
                 cwd=temp,stdout=log,stderr=subprocess.STDOUT)
             def status():
                 with urlopen(cfg4['node1_status_url'],timeout=1) as r: return json.load(r)
+            def set_fan_mode(mode):
+                request = Request(f'{node1_url}/api/fan_toggle',
+                                  data=json.dumps({'mode': mode}).encode('utf-8'),
+                                  headers={'Content-Type': 'application/json'})
+                with urlopen(request, timeout=2) as response:
+                    assert json.load(response)['ok']
             wait(lambda:status())
             if args.mock_presets:
                 process=subprocess.run([sys.executable,str(ROOT/'node1/mock_client.py'),
@@ -125,10 +151,10 @@ def exercise(args,mqtt_port,web_port,temp):
             hw.read_environment=lambda:(25.0,75.0)
             sample(); wait(lambda:status()['env']['fan_on'] is True)
             assert status()['env']['is_warning']
-            send('parking/env/control',{'fan_cmd':'OFF','mode':'MANUAL'})
+            set_fan_mode('MANUAL')
             wait(lambda:controller.fan.mode=='off'); sample()
             wait(lambda:status()['env']['fan_on'] is False)
-            send('parking/env/control',{'fan_cmd':'AUTO','mode':'AUTO'})
+            set_fan_mode('AUTO')
             wait(lambda:controller.fan.mode=='auto'); sample()
             wait(lambda:status()['env']['fan_on'] is True)
             passed('Humidity ventilation and remote manual/auto control')
@@ -156,17 +182,41 @@ def exercise(args,mqtt_port,web_port,temp):
             wait(lambda:status()['slots'][0]['status']=='UNKNOWN')
             assert status()['capacity']['entry_available']==0
             passed('Sensor fault does not fabricate an empty space')
+
+            # Trigger another decision after the last HTTP poll to test live log flushing.
+            assert gate(cars[1]) == {'cmd': 'DENY', 'reason': 'DUPLICATE'}
+            expected_log_messages = (
+                f'입차 승인: 차량={cars[0]} 구역=A1',
+                '입차 거부: 차량=78라8888 사유=FULL',
+                f'입차 거부: 차량={cars[1]} 사유=DUPLICATE',
+                f'출차 거부: 차량={cars[0]} 사유=UNPAID',
+                '주차면 상태 갱신: 구역=A1 상태=OCCUPIED',
+                '주차면 상태 갱신: 구역=A1 상태=UNKNOWN',
+                '환경 상태 갱신: 온도=25.0 습도=75.0 경보=True 팬=True',
+                '환기팬 제어 요청: 명령=OFF 모드=MANUAL',
+                '환기팬 제어 요청: 명령=AUTO 모드=AUTO',
+                f'키오스크 요금 응답: 차량={cars[0]} 조회=True 정산=False',
+                f'사전 정산 완료: 차량={cars[0]}',
+                f'키오스크 요금 응답: 차량={cars[0]} 조회=True 정산=True',
+                f'출차 승인: 차량={cars[0]}',
+            )
+            def missing_log_messages():
+                output = log_path.read_text(encoding='utf-8', errors='replace')
+                return [message for message in expected_log_messages if message not in output]
+            try:
+                wait(lambda: not missing_log_messages(), timeout=2)
+            except AssertionError as error:
+                raise AssertionError(f'Node 1 live log is missing: {missing_log_messages()}') from error
+            assert server.poll() is None
+            passed('Node 1 logs decisions and updates before the process exits')
             return results
         finally:
             if backend is not None: backend.stop()
             if transport is not None: transport.stop()
             if auxiliary is not None:
                 auxiliary.disconnect(); auxiliary.loop_stop()
-            if server is not None:
-                server.terminate()
-                try: server.wait(timeout=5)
-                except subprocess.TimeoutExpired: server.kill(); server.wait(timeout=5)
-            if not results or len(results)<(3 if args.mock_presets else 9):
+            if server is not None: stop_server(server)
+            if len(results)<(3 if args.mock_presets else 10):
                 log.flush(); print(log_path.read_text(encoding='utf-8',errors='replace'))
 
 async def run(args):
