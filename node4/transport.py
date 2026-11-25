@@ -108,11 +108,13 @@ class MQTTBackend:
             with self._condition:
                 self._pending_car, self._reply = None, None
 
-    def _sessions(self):
+    def _sessions(self, timeout=None):
         url = self.settings.get('node1_status_url')
         if not url:
             return None
-        with urlopen(url, timeout=self.settings['connection_timeout_seconds']) as response:
+        if timeout is None:
+            timeout = self.settings['connection_timeout_seconds']
+        with urlopen(url, timeout=timeout) as response:
             body = response.read(1024 * 1024 + 1)
         if len(body) > 1024 * 1024:
             raise ValueError('Node 1 status response is too large')
@@ -120,6 +122,15 @@ class MQTTBackend:
         if not isinstance(data, dict) or not isinstance(data.get('sessions'), list):
             raise ValueError('Invalid Node 1 status response')
         return data['sessions']
+
+    def is_connected_to_node1(self):
+        if not self._online.is_set():
+            return False
+        try:
+            sessions = self._sessions(timeout=1)
+        except (OSError, ValueError):
+            return False
+        return sessions is not None and self._online.is_set()
 
     def quote(self, request):
         with self._serial:

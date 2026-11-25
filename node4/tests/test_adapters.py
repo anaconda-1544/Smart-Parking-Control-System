@@ -186,6 +186,17 @@ class MQTTAdapterTests(unittest.TestCase):
         self.assertEqual(self.backend.confirm({'request_id': 'bad', 'plate': '12가3456'})['status'], 'failed')
         self.assertEqual(self.backend._client.messages, [])
 
+    def test_connection_status_requires_mqtt_subscription_and_node1_status(self):
+        with patch.object(self.backend, '_sessions', return_value=[]) as sessions:
+            self.assertTrue(self.backend.is_connected_to_node1())
+            sessions.assert_called_once_with(timeout=1)
+        with patch.object(self.backend, '_sessions', side_effect=OSError):
+            self.assertFalse(self.backend.is_connected_to_node1())
+        self.backend._on_disconnect(None, None, None, None, None)
+        with patch.object(self.backend, '_sessions') as sessions:
+            self.assertFalse(self.backend.is_connected_to_node1())
+            sessions.assert_not_called()
+
     def test_ignore_retained_foreign_and_malformed_replies(self):
         self.backend._pending_car = '12가3456'
         for payload, retained in [(b'[]', False), (b'bad', False),

@@ -27,9 +27,14 @@ class BrowserTests(unittest.TestCase):
         return re.search(r'name="token" value="([^"]+)"',reply.get_data(as_text=True)).group(1)
 
     def test_lookup_does_not_pay_until_explicit_confirmation(self):
+        landing = self.client.get('/').get_data(as_text=True)
+        self.assertNotIn('카드 삽입', landing)
+        for digit in '0123456789':
+            self.assertIn(f'data-digit="{digit}"', landing)
         response=self.post('/quote',plate='1234')
         self.assertEqual(response.status_code,200)
         self.assertEqual(self.backend._paid,set())
+        self.assertIn('>카드 삽입</button>', response.get_data(as_text=True))
         token=self.get_token(response)
         response=self.post('/confirm',token=token)
         self.assertEqual(response.status_code,200)
@@ -66,7 +71,10 @@ class BrowserTests(unittest.TestCase):
         with patch.object(self.backend,'confirm',return_value=None):
             reply=self.post('/confirm',token=token)
         self.assertEqual(reply.status_code,503)
-        self.assertNotIn('정산 완료:',reply.get_data(as_text=True))
+        self.assertNotIn('정산 완료',reply.get_data(as_text=True))
+
+    def test_offline_preview_reports_server_disconnected(self):
+        self.assertEqual(self.client.get('/api/connection').json, {'connected': False})
 
 
 class GPIOPolarityTests(unittest.TestCase):
