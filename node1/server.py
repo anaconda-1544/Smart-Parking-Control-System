@@ -18,6 +18,7 @@ if __name__ == "__main__":
         sys.stdout.reconfigure(encoding="utf-8")
     logging.basicConfig(level=logging.INFO, stream=sys.stdout,
                         format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 # ==========================================
 # 1. GPIO 하드웨어 매핑 (BCM 핀 번호)
@@ -186,10 +187,14 @@ def on_message(client, userdata, msg):
         if type(payload.get("fan_on")) is not bool or type(payload.get("is_warning")) is not bool:
             logger.warning("[MQTT] 환경 상태 무시: 잘못된 팬 또는 경보 상태")
             return
-        env_state.update(temp=temp, humi=humi, is_warning=payload["is_warning"],
+        server_warning = (temp is not None and temp >= 28.0) or (humi is not None and humi >= 70.0)
+        effective_warning = payload["is_warning"] or server_warning
+        if server_warning and not payload["is_warning"]:
+            logger.warning("[예외처리] 경보 미표기 감지 -> 서버 자체 경보 발령 (온도=%s, 습도=%s)", temp, humi)
+        env_state.update(temp=temp, humi=humi, is_warning=effective_warning,
                          fan_on=payload["fan_on"], sensor_ok=temp is not None and humi is not None)
         logger.info("환경 상태 갱신: 온도=%s 습도=%s 경보=%s 팬=%s",
-                    temp, humi, payload["is_warning"], payload["fan_on"])
+                    temp, humi, effective_warning, payload["fan_on"])
         if env_state["is_warning"]:
             add_event("WARN", "환경경보", f"온도 {temp}°C / 습도 {humi}% 임계치 초과")
             trigger_hw_feedback(LED_RED, .5, beep=True)
