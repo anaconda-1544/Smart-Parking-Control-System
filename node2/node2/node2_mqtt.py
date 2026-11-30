@@ -58,6 +58,11 @@ class ParkingMQTT:
             if data.get("cmd") not in ("OPEN", "DENY"):
                 return
 
+            if data.get("reason") == "EMERGENCY":
+                if data.get("cmd") == "OPEN":
+                    print("EMERGENCY OPEN RECEIVED!", flush=True)
+                return
+
             with self.lock:
                 if not self.pending:
                     return
