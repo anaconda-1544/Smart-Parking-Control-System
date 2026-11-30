@@ -283,6 +283,8 @@ HTML_DASHBOARD = """
         .cam-bar input { flex: 1; padding: 7px 10px; border-radius: 5px; border: 1px solid #444; background: #1a1e24; color: #fff; }
         .cam-box { background: #000; width: 100%; min-height: 180px; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: #888; overflow: hidden; }
         .cam-box img { width: 100%; max-height: 260px; object-fit: contain; display: none; }
+        .cam-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        .cam-label { font-size: 12px; color: #aaa; margin-bottom: 4px; }
         table { width: 100%; border-collapse: collapse; margin-top: 10px; }
         th, td { border: 1px solid #444; padding: 8px; text-align: center; }
         th { background: #3a414e; }
@@ -326,9 +328,21 @@ HTML_DASHBOARD = """
                 <input id="node2-ip" type="text" placeholder="Node 2 IP 입력 (예: 192.168.137.150)">
                 <button type="button" class="btn btn-cam" onclick="connectCam()">영상 연결</button>
             </div>
-            <div class="cam-box">
-                <img id="cam-stream" alt="Node 2 실시간 영상">
-                <span id="cam-placeholder">[HTTP 영상 스트림 대기 중: Node 2 IP 입력 후 연결]</span>
+            <div class="cam-grid">
+                <div>
+                    <div class="cam-label">입차 카메라 (Entry :5000)</div>
+                    <div class="cam-box">
+                        <img id="cam-stream-entry" alt="Node 2 입차 영상">
+                        <span id="cam-placeholder-entry">[입차 영상 대기 중]</span>
+                    </div>
+                </div>
+                <div>
+                    <div class="cam-label">출차 카메라 (Exit :5001)</div>
+                    <div class="cam-box">
+                        <img id="cam-stream-exit" alt="Node 2 출차 영상">
+                        <span id="cam-placeholder-exit">[출차 영상 대기 중]</span>
+                    </div>
+                </div>
             </div>
         </div>
     </div>
@@ -418,19 +432,23 @@ HTML_DASHBOARD = """
             fetchStatus();
         }
 
-        function connectCam() {
-            const ip = document.getElementById('node2-ip').value.trim();
-            if (!ip) return;
-            localStorage.setItem('node2_ip', ip);
-            const img = document.getElementById('cam-stream');
-            const ph = document.getElementById('cam-placeholder');
+        function bindStream(imgId, phId, url) {
+            const img = document.getElementById(imgId);
+            const ph = document.getElementById(phId);
             img.onload = () => { img.style.display = 'block'; ph.style.display = 'none'; };
             img.onerror = () => {
                 img.style.display = 'none';
                 ph.style.display = 'block';
-                ph.textContent = `[연결 대기/실패] http://${ip}:5000/video_feed`;
+                ph.textContent = `[연결 대기/실패] ${url}`;
             };
-            img.src = `http://${ip}:5000/video_feed`;
+            img.src = url;
+        }
+        function connectCam() {
+            const ip = document.getElementById('node2-ip').value.trim();
+            if (!ip) return;
+            localStorage.setItem('node2_ip', ip);
+            bindStream('cam-stream-entry', 'cam-placeholder-entry', `http://${ip}:5000/video_feed`);
+            bindStream('cam-stream-exit', 'cam-placeholder-exit', `http://${ip}:5001/video_feed`);
         }
 
         async function fetchStatus() {
