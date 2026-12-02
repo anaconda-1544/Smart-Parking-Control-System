@@ -51,6 +51,14 @@ except Exception as e:
 # 2. 서버 메모리 캐시 및 DB 초기화
 # ==========================================
 db = DBManager()
+if os.environ.get("TEST_SLOTS") == "1":
+    with db.lock:
+        for sid in ("A1", "A2", "A3"):
+            db.update_slot_status(sid, "EMPTY", 120.0)
+    logger.warning("[테스트 모드] A1~A3 구역을 초기 EMPTY 상태로 설정했습니다.")
+
+snapshots = {"entry": None, "exit": None}
+snapshot_ts = {"entry": 0.0, "exit": 0.0}
 
 # 4.3 지하 환경 상태 관리 규격 메모리 객체
 env_state = {
@@ -324,23 +332,19 @@ HTML_DASHBOARD = """
         <div class="col card">
             <h3>관제실 비상 제어 및 스트리밍 (Node 2)</h3>
             <button type="button" class="btn" onclick="emergencyOpen()">🚨 차단기 비상 강제 개방</button>
-            <div class="cam-bar">
-                <input id="node2-ip" type="text" placeholder="Node 2 IP 입력 (예: 192.168.137.150)">
-                <button type="button" class="btn btn-cam" onclick="connectCam()">영상 연결</button>
-            </div>
-            <div class="cam-grid">
+            <div class="cam-grid" style="margin-top: 10px;">
                 <div>
-                    <div class="cam-label">입차 카메라 (Entry :5000)</div>
+                    <div class="cam-label">최근 입차 차량 (Entry)</div>
                     <div class="cam-box">
-                        <img id="cam-stream-entry" alt="Node 2 입차 영상">
-                        <span id="cam-placeholder-entry">[입차 영상 대기 중]</span>
+                        <img id="cam-stream-entry" alt="입차 차량 사진">
+                        <span id="cam-placeholder-entry">[입차 사진 대기 중]</span>
                     </div>
                 </div>
                 <div>
-                    <div class="cam-label">출차 카메라 (Exit :5001)</div>
+                    <div class="cam-label">최근 출차 차량 (Exit)</div>
                     <div class="cam-box">
-                        <img id="cam-stream-exit" alt="Node 2 출차 영상">
-                        <span id="cam-placeholder-exit">[출차 영상 대기 중]</span>
+                        <img id="cam-stream-exit" alt="출차 차량 사진">
+                        <span id="cam-placeholder-exit">[출차 사진 대기 중]</span>
                     </div>
                 </div>
             </div>
@@ -432,23 +436,14 @@ HTML_DASHBOARD = """
             fetchStatus();
         }
 
-        function bindStream(imgId, phId, url) {
-            const img = document.getElementById(imgId);
-            const ph = document.getElementById(phId);
+        const lastSnapTs = { entry: 0, exit: 0 };
+        function updateSnapshot(gate, ts) {
+            if (!ts || ts === lastSnapTs[gate]) return;
+            lastSnapTs[gate] = ts;
+            const img = document.getElementById(`cam-stream-${gate}`);
+            const ph = document.getElementById(`cam-placeholder-${gate}`);
             img.onload = () => { img.style.display = 'block'; ph.style.display = 'none'; };
-            img.onerror = () => {
-                img.style.display = 'none';
-                ph.style.display = 'block';
-                ph.textContent = `[연결 대기/실패] ${url}`;
-            };
-            img.src = url;
-        }
-        function connectCam() {
-            const ip = document.getElementById('node2-ip').value.trim();
-            if (!ip) return;
-            localStorage.setItem('node2_ip', ip);
-            bindStream('cam-stream-entry', 'cam-placeholder-entry', `http://${ip}:5000/video_feed`);
-            bindStream('cam-stream-exit', 'cam-placeholder-exit', `http://${ip}:5001/video_feed`);
+            img.src = `/api/snapshot/${gate}?t=${ts}`;
         }
 
         async function fetchStatus() {
@@ -520,6 +515,10 @@ HTML_DASHBOARD = """
                         });
                     }
                 }
+                if (data.snapshots) {
+                    updateSnapshot('entry', data.snapshots.entry);
+                    updateSnapshot('exit', data.snapshots.exit);
+                }
                 document.getElementById('last-sync').textContent = new Date().toLocaleTimeString('ko-KR');
             } catch (e) {
                 console.error('상태 동기화 오류:', e);
@@ -527,11 +526,6 @@ HTML_DASHBOARD = """
         }
 
         window.addEventListener('DOMContentLoaded', () => {
-            const savedIp = localStorage.getItem('node2_ip');
-            if (savedIp) {
-                document.getElementById('node2-ip').value = savedIp;
-                connectCam();
-            }
             fetchStatus();
             setInterval(fetchStatus, 1500);
         });
@@ -553,7 +547,25 @@ def api_status():
     snapshot["env"] = dict(env_state)
     snapshot["stats"] = db.get_stats()
     snapshot["events"] = get_events()
+    snapshot["snapshots"] = dict(snapshot_ts)
     return jsonify(snapshot)
+
+@app.route("/api/snapshot/<gate>", methods=["GET", "POST"])
+def api_snapshot(gate):
+    if gate not in ("entry", "exit"):
+        return jsonify({"ok": False, "message": "Invalid gate"}), 400
+    if request.method == "POST":
+        f = request.files.get("image")
+        data = f.read() if f else request.get_data()
+        if not data:
+            return jsonify({"ok": False, "message": "No image data"}), 400
+        snapshots[gate] = data
+        snapshot_ts[gate] = time.time()
+        logger.info("[SNAPSHOT] %s 사진 수신 (%d bytes)", gate, len(data))
+        return jsonify({"ok": True, "gate": gate, "bytes": len(data)})
+    if not snapshots[gate]:
+        return ("No snapshot", 404)
+    return app.response_class(snapshots[gate], mimetype="image/jpeg")
 
 @app.route("/api/emergency_open", methods=["POST"])
 def api_emergency_open():
