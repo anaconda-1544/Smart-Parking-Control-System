@@ -8,7 +8,7 @@
 | 1 | `parking/gate/entry` | 2 → 1 | `car_num`, `timestamp` |
 | 2 | `parking/gate/exit` | 2 → 1 | `car_num`, `timestamp` |
 | 3 | `parking/gate/control` | 1 → 2 | `cmd`: OPEN/DENY, `reason` |
-| 4 | `parking/slot/guide` | 1 → 3 | `slot_id`, `guide_on`, `car_num` |
+| 4 | `parking/slot/guide` | 1 → 3, 선택 5 | `slot_id`, `guide_on`, `car_num` |
 | 5 | `parking/slot/status` | 3 → 1 | `slot_id`, `status`: EMPTY/OCCUPIED, `distance_cm` |
 | 6 | `parking/env/warning` | 3 → 1 | `temp`, `humi`, `is_warning`, `fan_on` |
 | 7 | `parking/env/control` | 1 → 3 | `fan_cmd`: ON/OFF/AUTO, `mode`: MANUAL/AUTO |

@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 .venv/
+.venv-node5/
 .pytest_cache/
 config.json
 .env

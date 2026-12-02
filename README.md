@@ -11,6 +11,7 @@ IoT 1조 — Raspberry Pi 4대 기반 스마트 주차 관제 및 지하 환경 
 | Node 2 | 고해강 | [node2/node2](node2/node2/README.md): 웹캠 OCR, 입출차 요청, Arduino LCD |
 | Node 3 | anaconda-1544 | [node3](node3/README.md): A1~A3 점유 감지, 녹색/적색 표시, 안내, 온습도와 팬 |
 | Node 4 | anaconda-1544 | [node4](node4/README.md): 차량 조회/선택, 웹 또는 LCD 키오스크, 모의 정산 |
+| Node 5 (선택) | anaconda-1544 | [node5](node5/README.md): 한국어 주차면 음성 안내, WAV 검증 및 Pi 3 차폐 FM 시험 |
 
 `main`은 통합본이고 `node3`, `node4` 브랜치는 해당 노드 전용 폴더를 유지합니다.
 Node 2 소스는 현재 `node2/node2/`에 있습니다. 팀원의 기존 파일 위치는 임의로 바꾸지 않았습니다.
