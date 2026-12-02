@@ -1,5 +1,6 @@
 """Node 5: listen to parking guidance and make a short Korean announcement."""
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 import io
 import json
@@ -180,6 +181,13 @@ def listen(args, handle):
         client.loop_stop()
 
 
+def check_bench_gpio4(root=Path("/sys/bus/w1/devices")):
+    # Conservative: do not contend with a kernel 1-Wire bus on this Pi.
+    # This cannot detect a physically plugged-in device; the operator must verify it.
+    if any(root.glob("w1_bus_master*")):
+        raise TransmitterError("1-Wire 버스가 활성 상태라 Pioneer600 FM 송출을 중지합니다.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -192,6 +200,11 @@ def main(argv=None):
     parser.add_argument("--fm", action="store_true", help="enable PiFmRds on an authorized RF bench only")
     parser.add_argument("--fm-bin", type=Path, help="absolute path to locally reviewed PiFmRds binary")
     parser.add_argument("--frequency", type=float, help="authorized FM carrier in MHz; no default")
+    parser.add_argument("--pioneer600", action="store_true", help="use the Waveshare OLED and controls")
+    parser.add_argument("--preset", action="append", type=float, default=[],
+                        help="repeat to set approved front-panel FM presets (MHz)")
+    parser.add_argument("--confirm-bench-gpio4", action="store_true",
+                        help="confirm isolated RF bench and no device attached to the Pioneer600 1-Wire port")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be in 1..65535")
@@ -202,32 +215,67 @@ def main(argv=None):
             parser.error("--fm requires Linux, an absolute existing --fm-bin, and an explicit FM --frequency")
     elif args.frequency is not None or args.fm_bin is not None:
         parser.error("--frequency and --fm-bin require --fm")
-    if not args.wav and not args.fm and not args.once:
+    if args.preset and not args.pioneer600:
+        parser.error("--preset requires --pioneer600")
+    frequencies = [*args.preset] + ([] if args.frequency is None else [args.frequency])
+    if args.pioneer600 and any(
+        not math.isfinite(f) or not 87.5 <= f <= 108 or f != round(f, 1) for f in frequencies
+    ):
+        parser.error("Pioneer600 frequencies must be in 87.5..108.0 MHz with at most one decimal")
+    if args.pioneer600 and args.fm and not args.confirm_bench_gpio4:
+        parser.error("Pioneer600 FM requires --confirm-bench-gpio4 (isolated bench, no 1-Wire device)")
+    if args.confirm_bench_gpio4 and not (args.pioneer600 and args.fm):
+        parser.error("--confirm-bench-gpio4 requires --pioneer600 --fm")
+    if not args.wav and not args.fm and not args.once and not args.pioneer600:
         parser.error("listening requires --wav or explicitly enabled --fm")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    panel = None
+
     def handle(guide, fresh=lambda: True):
+        if not fresh():
+            return
         if args.wav or args.fm:
             wav = synthesize(guide.tts_line, args.tts_bin)
             if not fresh():
                 return
             if args.wav:
                 args.wav.write_bytes(wav)
+        if args.fm and panel:
+            check_bench_gpio4()
+        if not fresh():
+            return
+        frequency = panel.guide(guide.slot, tx=args.fm) if panel else args.frequency
+        success = False
+        try:
             if args.fm:
-                transmit(wav, args.fm_bin, args.frequency)
+                transmit(wav, args.fm_bin, frequency)
+            success = True
+        finally:
+            if panel:
+                panel.done(success)
         LOG.info("주차 안내 처리: %s", guide.slot)
 
     try:
-        if args.once:
-            guide = parse_guide(json.dumps(dict(zip(("car_num", "slot_id"), args.once)) |
-                                           {"guide_on": True}).encode())
-            if not guide:
-                parser.error("invalid plate or parking bay")
-            print(guide.line)
-            handle(guide)
-        else:
-            listen(args, handle)
-    except (OSError, ValueError, EOFError, wave.Error, subprocess.SubprocessError, TransmitterError) as exc:
+        with ExitStack() as stack:
+            if args.pioneer600:
+                from pioneer600 import open_panel
+                if args.fm:
+                    check_bench_gpio4()
+                initial = args.frequency if args.fm else (args.preset[0] if args.preset else None)
+                presets = ([initial, *args.preset] if initial is not None else [])
+                panel = stack.enter_context(open_panel(presets, initial, rf_enabled=args.fm))
+            if args.once:
+                guide = parse_guide(json.dumps(dict(zip(("car_num", "slot_id"), args.once)) |
+                                               {"guide_on": True}).encode())
+                if not guide:
+                    parser.error("invalid plate or parking bay")
+                print(guide.line)
+                handle(guide)
+            else:
+                listen(args, handle)
+    except (OSError, ValueError, EOFError, ImportError, RuntimeError, wave.Error,
+            subprocess.SubprocessError, TransmitterError) as exc:
         LOG.error("Node5 종료: %s", exc)
         return 1
     return 0

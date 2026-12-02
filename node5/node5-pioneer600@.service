@@ -1,0 +1,19 @@
+[Unit]
+Description=Smart Parking Node 5 (Pioneer600)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=/opt/smart-parking
+RuntimeDirectory=smart-parking-node5
+RuntimeDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/smart-parking-node5.conf
+ExecStart=/opt/smart-parking/.venv-node5/bin/python /opt/smart-parking/node5/main.py --pioneer600 --broker ${NODE1_HOST} $NODE5_OPTIONS
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

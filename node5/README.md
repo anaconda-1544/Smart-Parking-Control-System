@@ -70,3 +70,55 @@ sudo -v
 PiFmRds에 WAV 경로 대신 파이프로 음성을 전달한다. upstream은 파일을 다시 감지만
 파이프는 다시 감을 수 없어 EOF에서 종료한다. 제한 시간을 넘기면 SIGTERM으로
 정리하고 Node 5를 중단한다. RDS에는 차량번호를 넣지 않는다.
+
+## Pioneer600: OLED, 조이스틱, 부저
+
+[Waveshare 공식 회로도](https://files.waveshare.com/upload/6/62/Pioneer600-Schematic.pdf)의
+SSD1306(128×64, SPI0 CE0, BCM16 D/C, BCM19 RESET) 및 PCF8574(I²C1, 0x20)를 사용한다.
+전원을 끈 상태에서 보드를 장착한다. Raspberry Pi OS의 `sudo raspi-config`에서 SPI와
+I²C를 활성화하고 재부팅한다. 일반 사용자에 SPI/I²C/GPIO 권한이 있어야 한다.
+
+```bash
+sudo apt install python3-venv python3-pil python3-spidev python3-rpi.gpio espeak-ng
+python3 -m venv --system-site-packages .venv-node5
+.venv-node5/bin/pip install -r node5/requirements.txt -r node5/requirements-pioneer600.txt
+NODE1_HOST=192.0.2.1  # Node 1의 실제 IP로 변경
+.venv-node5/bin/python node5/main.py --broker "$NODE1_HOST" --pioneer600 --wav "$HOME/node5-guide.wav"
+```
+
+OLED는 Node 5의 로컬 IPv4(부팅 후 네트워크 연결 시 갱신), 선택 주파수 또는
+`FM off`, 마지막 안내 주차면을 표시한다. 번호판은 화면에 표시하지 않는다.
+송출 상태는 프로세스 기준이며 실제 전파 수신 여부를 뜻하지 않는다.
+
+* 조이스틱 위/아래: 반복해서 지정한 `--preset` 목록에서 다음/이전 값 선택.
+  선택값은 다음 안내부터 사용하며, 전송 중에는 바꾸지 않는다. 재시작하면 초기값으로 돌아온다.
+  WAV 모드에서 지정한 프리셋은 `SET`으로 표시되며 실제로 송신하지 않는다.
+* 부저: PiFmRds 프로세스로 송출할 때 짧게 두 번. WAV 전용 모드는 전파와 알림음을 모두 끈다.
+* FM은 기존의 차폐 시험 옵션(`--fm`, `--fm-bin`, `--frequency`)에
+  `--confirm-bench-gpio4`를 추가해 명시적으로 켜야 한다. 주파수 프리셋은 모두 해당 시험에서 허용된 것만 지정한다.
+  **Pioneer600의 1-Wire 단자와 PiFmRds가 BCM4를 공유한다.** 1-Wire 단자가 비어 있고
+  1-Wire가 비활성인 것을 확인하기 전에는 이 조합을 사용하지 않는다.
+  활성 Linux 1-Wire 버스가 감지되면 시작 및 송출을 거부하지만, 소프트웨어는 물리 연결 자체를 확인하지 못한다.
+  자동 실행 시에도 새 MQTT 배정이 오기 전에는 송출하지 않는다.
+
+### 전원 켤 때 자동 실행
+
+저장소와 위 가상환경을 `/opt/smart-parking`에 준비한다. 서비스 경로나 계정에
+맞춰 수정할 수 있다. `/etc/smart-parking-node5.conf`를 만들고 실제 Node 1 IP를 넣는다.
+기본 예시는 **FM을 켜지 않는다**.
+
+```ini
+NODE1_HOST=NODE1_IP_HERE
+NODE5_OPTIONS="--wav /run/smart-parking-node5/guide.wav"
+```
+
+```bash
+sudo install -m 644 node5/node5-pioneer600@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now "node5-pioneer600@$(id -un).service"
+journalctl -u "node5-pioneer600@$(id -un).service" -f
+```
+
+차폐 시험에서만 사용할 경우, 먼저 수동 실행과 권한을 확인한 뒤 위 옵션 파일에 필요한
+FM 플래그와 승인된 프리셋을 추가한다. 서비스 전체를 root로 실행하거나 송신 권한을
+넓게 허용하지 않는다.
