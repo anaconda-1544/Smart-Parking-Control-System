@@ -10,7 +10,7 @@ import threading
 import time
 from flask import Flask, jsonify, render_template_string, request
 import paho.mqtt.client as mqtt
-from db_manager import DBManager
+from db_manager import DBManager, classify_vehicle
 
 logger = logging.getLogger("node1")
 if __name__ == "__main__":
@@ -53,9 +53,9 @@ except Exception as e:
 db = DBManager()
 if os.environ.get("TEST_SLOTS") == "1":
     with db.lock:
-        for sid in ("A1", "A2", "A3"):
+        for sid in db.slot_ids:
             db.update_slot_status(sid, "EMPTY", 120.0)
-    logger.warning("[테스트 모드] A1~A3 구역을 초기 EMPTY 상태로 설정했습니다.")
+    logger.warning("[테스트 모드] %s 구역을 초기 EMPTY 상태로 설정했습니다.", ",".join(db.slot_ids))
 
 snapshots = {"entry": None, "exit": None}
 snapshot_ts = {"entry": 0.0, "exit": 0.0}
@@ -145,18 +145,21 @@ def on_message(client, userdata, msg):
         car = car.strip()
 
     if topic == "parking/gate/entry":
+        vtype = classify_vehicle(car)
+        vlabel = "대형" if vtype == "LARGE" else "소형"
         with db.lock:
             duplicate = db.get_active_session(car) is not None
             session = None if duplicate else db.create_session(car)
         if session is None:
             reason = "DUPLICATE" if duplicate else "FULL"
-            logger.warning("입차 거부: 차량=%s 사유=%s", car, reason)
-            add_event("WARN", "입차거부", f"{car} ({reason})")
+            logger.warning("입차 거부: 차량=%s [%s] 사유=%s", car, vlabel, reason)
+            detail = "DUPLICATE" if duplicate else f"{vlabel} 만차"
+            add_event("WARN", "입차거부", f"{car} ({detail})")
             _publish(client, "parking/gate/control", {"cmd": "DENY", "reason": reason})
             trigger_hw_feedback(LED_RED, 1, beep=True)
             return
-        logger.info("입차 승인: 차량=%s 구역=%s 세션=%s", car, session["slot_id"], session["session_id"])
-        add_event("OK", "입차승인", f"{car} → {session['slot_id']} 배정")
+        logger.info("입차 승인: 차량=%s [%s] 구역=%s 세션=%s", car, vlabel, session["slot_id"], session["session_id"])
+        add_event("OK", "입차승인", f"{car} [{vlabel}] → {session['slot_id']} 배정")
         _publish(client, "parking/gate/control", {"cmd": "OPEN", "reason": "ENTRY_OK"})
         _publish(client, "parking/slot/guide", {"slot_id": session["slot_id"], "guide_on": True, "car_num": car})
         trigger_hw_feedback(LED_GREEN, 1)

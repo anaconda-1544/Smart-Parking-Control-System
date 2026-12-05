@@ -1,5 +1,6 @@
 """TinyDB parking sessions. Admission reservations and physical occupancy are separate."""
 from __future__ import annotations
+import re
 import math
 import os
 import threading
@@ -20,11 +21,19 @@ def locked(fn):
     return wrapped
 
 
+def classify_vehicle(car_num):
+    m = re.match(r'^(\d+)', str(car_num or '').strip())
+    if m and len(m.group(1)) == 2 and 70 <= int(m.group(1)) <= 99:
+        return 'LARGE'
+    return 'SMALL'
+
 class DBManager:
-    def __init__(self, path=None, slot_ids=None, clock=time.monotonic):
+    def __init__(self, path=None, slot_ids=None, clock=time.monotonic, large_slots=None):
         self.lock = threading.RLock()
         self.clock = clock
         self.slot_ids = tuple(slot_ids or os.environ.get('PARKING_SLOT_IDS', 'A1,A2,A3').split(','))
+        raw_large = large_slots if large_slots is not None else os.environ.get('PARKING_LARGE_SLOTS', '').split(',')
+        self.large_slots = tuple(s.strip() for s in raw_large if s and s.strip())
         self.sensor_timeout = float(os.environ.get('PARKING_SENSOR_TIMEOUT', '15'))
         if not self.slot_ids or any(not s.strip() for s in self.slot_ids) or len(set(self.slot_ids)) != len(self.slot_ids):
             raise ValueError('Invalid parking slot IDs')
@@ -54,11 +63,18 @@ class DBManager:
     def _fresh(self, slot):
         return slot in self._last_seen and self.clock() - self._last_seen[slot] <= self.sensor_timeout
 
+    def get_slot_type(self, slot_id):
+        return 'LARGE' if slot_id in self.large_slots else 'SMALL'
+
     @locked
-    def get_available_slot(self):
+    def get_available_slot(self, vehicle_type=None):
         active = {s.get('slot_id') for s in self.sessions.all() if s.get('state') == 'PARKED'}
         for s in self.slots.all():
             sid = s['slot_id']
+            if vehicle_type == 'LARGE' and sid not in self.large_slots:
+                continue
+            if vehicle_type == 'SMALL' and sid in self.large_slots:
+                continue
             if (sid in self.slot_ids and sid not in active and self._fresh(sid)
                     and s['status'] == 'EMPTY' and not s.get('guide_on')):
                 return sid
@@ -78,13 +94,14 @@ class DBManager:
     def create_session(self, car_num, slot_id=None):
         if self.get_active_session(car_num) is not None:
             return None  # A duplicate entry never creates another reservation.
-        available = self.get_available_slot()
+        vtype = classify_vehicle(car_num)
+        available = self.get_available_slot(vtype)
         slot_id = slot_id or available
         if slot_id is None or slot_id != available:
             return None
         row = {'session_id': self.get_next_session_id(), 'car_num': car_num, 'slot_id': slot_id,
-               'entry_time': self.now(), 'paid': False, 'paid_fee': 0, 'paid_time': '',
-               'exit_time': '', 'state': 'PARKED'}
+               'vehicle_type': vtype, 'entry_time': self.now(), 'paid': False, 'paid_fee': 0,
+               'paid_time': '', 'exit_time': '', 'state': 'PARKED'}
         self.sessions.insert(row)
         self.set_guide_flag(slot_id, True)
         return row
