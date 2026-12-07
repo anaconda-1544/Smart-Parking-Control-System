@@ -33,13 +33,13 @@ class Guide:
 
     @property
     def line(self):
-        return f"차량번호 {self.car[-4:]} 은 {self.slot} 주차면으로 이동하세요, {self.slot} 주차면 입니다"
+        return f"차량번호 {self.car}, {self.slot} 주차면으로 이동하세요. {self.slot} 주차면입니다."
 
     @property
     def tts_line(self):
-        suffix = " ".join(DIGITS[int(n)] for n in self.car[-4:])
+        plate = " ".join(DIGITS[int(ch)] if "0" <= ch <= "9" else ch for ch in self.car)
         bay = LETTERS[self.slot[0]] + " " + " ".join(DIGITS[int(n)] for n in self.slot[1:])
-        return f"차량번호 {suffix} 은 {bay} 주차면으로 이동하세요. {bay} 주차면입니다."
+        return f"차량번호 {plate}, {bay} 주차면으로 이동하세요. {bay} 주차면입니다."
 
 
 def parse_guide(raw, retained=False):

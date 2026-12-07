@@ -22,10 +22,11 @@ def fixture_wav():
 
 
 class Node5Tests(unittest.TestCase):
-    def test_announcement_masks_plate_and_spells_digits(self):
+    def test_announcement_preserves_entire_plate_and_spells_digits(self):
         guide = parse_guide(msg())
-        self.assertEqual(guide.line, "차량번호 3456 은 A1 주차면으로 이동하세요, A1 주차면 입니다")
-        self.assertEqual(guide.tts_line, "차량번호 삼 사 오 육 은 에이 일 주차면으로 이동하세요. 에이 일 주차면입니다.")
+        self.assertEqual(guide.line, "차량번호 12가3456, A1 주차면으로 이동하세요. A1 주차면입니다.")
+        self.assertEqual(guide.tts_line, "차량번호 일 이 가 삼 사 오 육, 에이 일 주차면으로 이동하세요. 에이 일 주차면입니다.")
+        self.assertIn("일 이 삼 나 공 공 일 이", parse_guide(msg(car_num="123나0012")).tts_line)
         self.assertIn("공 공 일 이", parse_guide(msg(car_num="0012", slot_id="C19")).tts_line)
 
     def test_reject_old_off_and_invalid(self):
@@ -93,6 +94,16 @@ class Node5Tests(unittest.TestCase):
     def test_default_fixture_never_touches_rf(self, _print, fm):
         self.assertEqual(main(["--once", "12가3456", "A1"]), 0)
         fm.assert_not_called()
+
+    @patch("main.synthesize", return_value=b"fake-wav")
+    @patch("pathlib.Path.write_bytes")
+    def test_fixture_wav_synthesizes_full_plate(self, write_bytes, tts):
+        self.assertEqual(main(["--once", "12가3456", "A1", "--wav", "guide.wav"]), 0)
+        tts.assert_called_once_with(
+            "차량번호 일 이 가 삼 사 오 육, 에이 일 주차면으로 이동하세요. 에이 일 주차면입니다.",
+            "espeak-ng",
+        )
+        write_bytes.assert_called_once_with(b"fake-wav")
 
     @patch("main.sys.platform", "linux")
     @patch("main.transmit")
